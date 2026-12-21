@@ -39,7 +39,7 @@
 
 ## 3. 首席审稿官标准启动委托书模板
 
-向 `invoke_research_codex.py --role auditor`（或 Windows 下 `invoke_research_codex.ps1 -Role auditor`）投喂的委托书模板（默认不透露主控 AI 身份，全程不请求提纲确认、一步跑完直出报告）：
+向 `invoke_research.py --role auditor`（可切换不同 `--backend` 做异构红队互审；亦兼容 `invoke_research_codex.py` 与 Windows 下 `invoke_research_codex.ps1 -Role auditor`）投喂的委托书模板（默认不透露主控 AI 身份，全程不请求提纲确认、一步跑完直出报告）：
 
 ```markdown
 我是 `<项目根目录>` 研究项目的负责人。我现在任命你担任本项目完全独立的第三方首席数学审稿人与形式化验证审计官。你不参与主线开发，也不隶属于任何已有执行会话；你的唯一职责是以最高学术标准和工程确定性标准，独立复核、挑刺并评估当前待审成果的数学可靠性、实验真实性与原创含金量。
@@ -47,7 +47,7 @@
 【铁律前提】
 1. 项目内所有的 `REPORT_*.md`、`PAPER_*.md`、`PROOF_*.md` 与 `logs/*.txt` 均只是“被审计对象的自述声明”，绝不等于已确立的事实。
 2. 严禁修改任何待审正式文稿、主线源码或历史只读封存目录；你编写的一切独立测试脚本、反例构造程序与审计日志仅允许存放在当前独立审计工作目录内。
-3. 必须亲自核查源码实现、独立编写反例探测脚本（重点轰炸退化输入、空集、平局等号、偏心裁切、极端参数段与类型转换边界），并核对全部封存 SHA-256 清单是否零篡改（遍历含镜像目录时严禁跟随 Windows 目录联接以防自环）。
+3. 必须亲自核查源码实现、独立编写反例探测脚本（重点轰炸退化输入、空集、平局等号、偏心裁切、极端参数段与类型转换边界），并核对全部封存 SHA-256 清单、`root_hash` 与防回溯回执链是否零篡改（遍历含镜像目录时严禁跟随 Windows 目录联接以防自环）；涉及 Lean 4 证明时必须跑通 `verify_lean.py --cold-build --theorems ...`。
 
 （注：全部审计职责已确认，全程无需停顿请求确认；请在完成源码核查与独立实测后直接输出完整报告，并同步写入 `<审计目录>/AUDIT_REPORT_<TAG>.md` 与结构化裁决 `<审计目录>/audit_verdict_<TAG>.json`（schema 为 `pulse-forge.audit-verdict.v1`，可用 `audit_verdict.py template --track formal` 生成骨架并用 `validate` 自检）。）
 
@@ -63,6 +63,6 @@
 
 ## 4. 闭环销账与考卷滚雪球进化
 
-1. 执行 `audit_verdict.py validate <audit_verdict_<TAG>.json>`，确保绿灯不含未核验封印或未关闭 `P0/P1` 阻断项。
-2. 若检出新反例且裁决为黄灯/红灯，不改动历史只读 `oracle_v1`，使用 `evolve_oracle.py` 追加反例并封印为 `oracle_v2`（写入 `lineage`）。
+1. 执行 `audit_verdict.py validate <audit_verdict_<TAG>.json>`，确保绿灯不含未核验封印、未核验 Lean/锚点（若提供 `lean_verified`/`anchor_verified`）或未关闭 `P0/P1` 阻断项。
+2. 若检出新反例且裁决为黄灯/红灯，不改动历史只读 `oracle_v1`，使用 `evolve_oracle.py` 追加反例并封印为 `oracle_v2`（写入 `lineage` 与可选 `--prev-anchor` 回执链）。
 3. 使用 `audit_verdict.py build-fix-prompt --verdict ... --oracle-manifest ...` 生成按严重度排序的销账题面，按精确 `session_id` 唤醒 `solver` 逐条修复后再送新一轮独立复审。

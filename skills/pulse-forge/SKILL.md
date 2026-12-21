@@ -4,14 +4,14 @@ description: >-
   Cross-platform dual-track research engine supporting both Formal/Theoretical
   research (math proofs, algorithms, Lean 4 formal verification) and Empirical/
   Experimental science (biosignals/BME, chemistry, bioinfo, physics/TS, ML)
-  by alternating Mode B (clean-room minimal-prompt sparks) with Mode A
-  (SHA-256 sealed oracles/splits, convergent solving, and independent
-  double-blind auditing) via OpenAI Codex CLI.
+  with heterogeneous backends (Codex CLI, Gemini CLI, OpenAI-compatible HTTP,
+  Custom CLI), anti-backdating SHA-256 anchor receipts, Lean 4 compiler hard
+  gate, and independent double-blind auditing.
 ---
 
 # PulseForge — 脉冲锻炉双模态科研引擎 (`pulse-forge`)
 
-本技能将高难度**双轨科研任务**组织为一套**脉冲式发散—收敛四拍循环架构**，由 Antigravity 担任**主控架构师与最高验收官**，通过物理隔离的工作目录与精确 `SessionId` 调度本地 Codex / GPT 模型分饰三种严格正交的执行角色（`spark` / `solver` / `auditor`）：
+本技能将高难度**双轨科研任务**组织为一套**脉冲式发散—收敛四拍循环架构**，由 Antigravity 担任**主控架构师与最高验收官**，通过物理隔离的工作目录与精确 `SessionId` 调度多种异构后端（`codex` / `gemini` / `openai-compat` / `custom-cmd`）分饰三种严格正交的执行角色（`spark` / `solver` / `auditor`）：
 
 - **Track 1 — Formal & Theoretical（理论与形式化轨）**：数学证明、算法复杂度、密码学与 Lean 4 / Coq / SMT 形式化验证。
 - **Track 2 — Empirical & Experimental（通用实证与 ML 轨）**：生物医学工程（EEG/ECG/EMG、医学影像、临床预测）、化学与材料、生物信息学、物理/地学/时序预测、通用机器学习与系统基准（详情见 [empirical_science_protocol.md](./references/empirical_science_protocol.md)）。
@@ -71,9 +71,12 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/pulse_status.py" "<LAB_ROOT>"
 
 ```bash
 # 1. 封印外部硬考卷目录并设为操作系统只读属性（自动跳过 symlink / Reparse Point）
+#    可选：--anchor-git / --require-clean-git / --anchor-file <receipt.json> / --prev-anchor <v1.receipt.json>
 python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_oracle.py" \
   seal "<考卷或封存目录路径>" \
   --out "<清单输出路径.json>" \
+  --anchor-git \
+  --anchor-file "<清单输出路径.anchor.json>" \
   --set-readonly
 
 # 2. 跨学科防泄漏数据切分校验并封印（支持 --group-col / --time-col / --id-col / --label-col / --fold-col / --ordered-folds）
@@ -83,6 +86,7 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_split.py" \
   --id-col sample_id \
   --group-col subject_id \
   --label-col label \
+  --anchor-file "<MANIFEST_OUT>/split_manifest.anchor.json" \
   --set-readonly
 
 # 多折 GroupKFold / LOSO 校验并封印（按 fold 列逐折核验零泄漏）
@@ -100,9 +104,15 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" permutation "<preds.cs
 python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" null-check --scores 0.47 0.52 0.49 0.54 0.48 --max-single-dev 0.25 --max-std 0.15
 python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" collapse-check --input-file "<preds.csv>" --score-col y_score
 
-# 4. 独立核验封存目录或切分清单（0=无篡改/无泄漏，1=异常）
-python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_oracle.py" verify "<考卷路径>" --manifest "<oracle_manifest.json>"
-python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_split.py" verify --manifest "<split_manifest.json>"
+# 4. 理论轨 Lean 4 编译器硬闸门（静态违禁词扫描 + 可选冷构建 + #print axioms 白名单校验）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/verify_lean.py" "<LEAN_PROJECT_OR_FILE>" \
+  --cold-build \
+  --theorems main_theorem \
+  --out "<LAB_ROOT>/lean_verify_stage1.json"
+
+# 5. 独立核验封存目录、切分清单或防回溯回执链（0=无篡改/无泄漏，1=异常）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_oracle.py" verify "<考卷路径>" --manifest "<oracle_manifest.json>" --anchor-file "<oracle_manifest.anchor.json>"
+python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_split.py" verify --manifest "<split_manifest.json>" --anchor-file "<split_manifest.anchor.json>"
 ```
 
 ### 3.1b 辩证闭环工具（`dialectic_spark.py` / `audit_verdict.py` / `evolve_oracle.py`）
@@ -130,14 +140,32 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/evolve_oracle.py" \
   --set-readonly
 ```
 
-### 3.2 三角色持久化调度与精确会话恢复（`invoke_research_codex.py`）
+### 3.2 异构多后端持久化调度与精确会话恢复（`invoke_research.py` / 兼容 `invoke_research_codex.py`）
 
-每次运行均在目标工作目录 `logs/` 下自动生成 `stream_<Tag>.jsonl`、`final_<Tag>.md`、`stderr_<Tag>.log` 与记录真实 UUID 的 `session_<Tag>.json`：
-- 默认**沿用本机 `~/.codex/config.toml` 的模型与推理档位**，如需覆盖请显式传 `--model` / `--reasoning-effort`；
-- 默认**自动探测 Codex CLI 版本参数**（新版使用 `--approve-for-me`，旧版自动回退兼容）；
+每次运行均在目标工作目录 `logs/` 下自动生成 `stream_<Tag>.jsonl`、`final_<Tag>.md`、`stderr_<Tag>.log` 与记录真实 UUID 和 `backend` 的 `session_<Tag>.json`：
+- 通过 `--backend` 切换 `codex`（默认）、`gemini`、`openai-compat`（直连 DeepSeek / Qwen / Ollama / vLLM 等，API Key 仅从 `--api-key-env` 环境变量读取且永不落盘）或 `custom-cmd`；
+- `dialectic_spark.py` 支持 `--pro-backend` 与 `--anti-backend` 异构双净室对撞；
+- 默认**自动探测 Codex / Gemini CLI 版本参数**；
 - 支持 `--max-minutes <M>` 与 `--idle-timeout <SEC>` 防卡死熔断（超时终止并返回退出码 `124`）；
-- `--sealed-manifest` 自动识别 `oracle-seal.v1` 与 `split-seal.v1` 清单并在运行前后双重校验；
+- `--sealed-manifest` 自动识别 `oracle-seal.v1` 与 `split-seal.v1` 清单，并支持 `--sealed-anchor` 在运行前后双重核验防回溯回执链；
 - 默认走安全沙箱；仅在需要跨目录工具链且确认环境可控时才显式附加 `--bypass-sandbox`，且 `manifest.json` 必须存放在执行端工作目录之外。
+
+```bash
+# 【异构双净室示例：codex 提方案 vs gemini 找漏洞】
+python3 -B -X utf8 "<SKILL_DIR>/scripts/dialectic_spark.py" \
+  --track empirical --tag "DIA_MIX" --lab-root "<实验室根目录>" \
+  --crystal-files "<CRYSTAL.md>" \
+  --pro-backend codex --anti-backend gemini
+
+# 【OpenAI-compatible 后端示例（如 DeepSeek / 本地 Ollama）】
+python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research.py" \
+  --backend openai-compat --api-base "https://api.deepseek.com/v1" \
+  --api-key-env DEEPSEEK_API_KEY --model "<MODEL_ID>" \
+  --role auditor --tag "AUDIT_ALT" --lab-root "<实验室根目录>" \
+  --sealed-manifest "<MANIFEST_OUT>/oracle_manifest.json" \
+  --sealed-anchor "<MANIFEST_OUT>/oracle_manifest.anchor.json" \
+  --prompt-file "<审计委托书.md>"
+```
 
 ```bash
 # 【第二拍：Mode B 净室极简点火】自动建空白净室、仅拷入结晶稿
@@ -177,7 +205,7 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
   --prompt-file "<按 references/auditor_rubric.md 编写的独立审稿委托书.md>"
 ```
 
-Windows PowerShell 用户亦可直接调用同目录等价脚本 `invoke_research_codex.ps1`（参数采用 `-Role` / `-Stance` / `-Tag` / `-LabRoot` / `-CrystalFiles` / `-SealedManifest` / `-PromptFile` / `-MaxMinutes` / `-IdleTimeout`）。
+Windows PowerShell 用户亦可直接调用同目录等价脚本 `invoke_research_codex.ps1`（参数采用 `-Role` / `-Stance` / `-Tag` / `-LabRoot` / `-CrystalFiles` / `-SealedManifest` / `-SealedAnchor` / `-PromptFile` / `-MaxMinutes` / `-IdleTimeout`）。
 
 ---
 

@@ -24,6 +24,8 @@ DIALECTIC_SPARK_SCRIPT = SCRIPTS_DIR / "dialectic_spark.py"
 PULSE_STATUS_SCRIPT = SCRIPTS_DIR / "pulse_status.py"
 INIT_LAB_SCRIPT = SCRIPTS_DIR / "init_lab.py"
 INVOKE_SCRIPT = SCRIPTS_DIR / "invoke_research_codex.py"
+INVOKE_MULTI_SCRIPT = SCRIPTS_DIR / "invoke_research.py"
+VERIFY_LEAN_SCRIPT = SCRIPTS_DIR / "verify_lean.py"
 INVOKE_PS1 = SCRIPTS_DIR / "invoke_research_codex.ps1"
 
 
@@ -880,6 +882,450 @@ class PulseForgeSmokeTests(unittest.TestCase):
             errors="replace",
         )
         self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+
+    def test_anchor_root_hash_receipt_and_git_chain(self) -> None:
+        import shutil
+        self.assertIsNotNone(shutil.which("git"), "git is required for anchor tests")
+
+        repo = self.tmp / "git_lab"
+        repo.mkdir()
+        oracle_dir = repo / "oracle_v1"
+        oracle_dir.mkdir()
+        case_file = oracle_dir / "cases.json"
+        case_file.write_text('{"ok": true}\n', encoding="utf-8")
+        splits_file = repo / "splits.csv"
+        splits_file.write_text("sample_id,subject_id,split\na,S1,train\nb,S2,test\n", encoding="utf-8")
+
+        def _git(*args: str) -> None:
+            r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(r.returncode, 0, r.stderr or r.stdout)
+
+        _git("init")
+        _git("config", "user.name", "PulseForge Test")
+        _git("config", "user.email", "test@example.invalid")
+        _git("add", ".")
+        _git("commit", "-m", "init sealed inputs")
+
+        manifests_dir = self.tmp / "manifests_out"
+        m1 = manifests_dir / "oracle_v1.json"
+        r1 = manifests_dir / "oracle_v1.anchor.json"
+        res_seal1 = self._run_py(
+            SEAL_SCRIPT, "seal", str(oracle_dir),
+            "--out", str(m1),
+            "--require-clean-git",
+            "--anchor-file", str(r1),
+        )
+        self.assertEqual(res_seal1.returncode, 0, res_seal1.stderr)
+        s1 = json.loads(res_seal1.stdout)
+        self.assertTrue(len(s1["root_hash"]) == 64)
+        self.assertTrue(s1["git_anchor"]["available"])
+        self.assertTrue(r1.is_file())
+
+        # Clean verify passes with anchor receipt
+        res_v1 = self._run_py(SEAL_SCRIPT, "verify", "--manifest", str(m1), "--anchor-file", str(r1))
+        self.assertEqual(res_v1.returncode, 0, res_v1.stderr)
+        self.assertTrue(json.loads(res_v1.stdout)["anchor_verified"])
+
+        # seal_split root_hash + anchor receipt
+        ms = manifests_dir / "split_v1.json"
+        rs = manifests_dir / "split_v1.anchor.json"
+        res_ss = self._run_py(
+            SEAL_SPLIT_SCRIPT, "seal", str(splits_file),
+            "--out", str(ms),
+            "--id-col", "sample_id",
+            "--group-col", "subject_id",
+            "--require-clean-git",
+            "--anchor-file", str(rs),
+        )
+        self.assertEqual(res_ss.returncode, 0, res_ss.stderr)
+        self.assertEqual(len(json.loads(res_ss.stdout)["root_hash"]), 64)
+        res_ss_v = self._run_py(SEAL_SPLIT_SCRIPT, "verify", "--manifest", str(ms), "--anchor-file", str(rs))
+        self.assertEqual(res_ss_v.returncode, 0, res_ss_v.stderr)
+        self.assertTrue(json.loads(res_ss_v.stdout)["anchor_verified"])
+
+        # Dirty worktree must be rejected by --require-clean-git
+        dirty = repo / "dirty.txt"
+        dirty.write_text("untracked\n", encoding="utf-8")
+        res_dirty = self._run_py(
+            SEAL_SCRIPT, "seal", str(oracle_dir),
+            "--out", str(manifests_dir / "oracle_dirty.json"),
+            "--require-clean-git",
+        )
+        self.assertEqual(res_dirty.returncode, 1)
+        self.assertIn("GIT_WORKTREE_DIRTY", res_dirty.stderr)
+        dirty.unlink()
+
+        # Tampering manifest metadata (without touching oracle files) must fail anchor check
+        m1_orig = m1.read_text(encoding="utf-8")
+        m1_mod = json.loads(m1_orig)
+        m1_mod["sealed_at_utc"] = "1999-01-01T00:00:00+00:00"
+        m1.write_text(json.dumps(m1_mod, indent=2) + "\n", encoding="utf-8")
+        res_mt = self._run_py(SEAL_SCRIPT, "verify", "--manifest", str(m1), "--anchor-file", str(r1))
+        self.assertEqual(res_mt.returncode, 1)
+        self.assertIn("ANCHOR_MANIFEST_TAMPERED", res_mt.stderr)
+
+        # invoke_research.py --sealed-anchor blocks tampered manifest at PREFLIGHT (exit 3)
+        stub = _make_stub_codex(self.tmp, "modern")
+        res_pf = self._run_py(
+            INVOKE_MULTI_SCRIPT,
+            "--backend", "codex",
+            "--role", "solver",
+            "--tag", "T_ANC_BLOCK",
+            "--lab-root", str(repo),
+            "--sealed-manifest", str(m1),
+            "--sealed-anchor", str(r1),
+            "--prompt", "Run solver.",
+            "--backend-bin", str(stub),
+            "--dry-run",
+        )
+        self.assertEqual(res_pf.returncode, 3)
+        self.assertIn("SEAL_VIOLATION_PREFLIGHT", res_pf.stderr)
+
+        # Restore m1 and test evolve_oracle receipt chain (v1 -> v2)
+        m1.write_text(m1_orig, encoding="utf-8")
+        extra_case = self.tmp / "extra_case.py"
+        extra_case.write_text("assert True\n", encoding="utf-8")
+        m2 = manifests_dir / "oracle_v2.json"
+        r2 = manifests_dir / "oracle_v2.anchor.json"
+        res_ev = self._run_py(
+            EVOLVE_ORACLE_SCRIPT,
+            "--base-manifest", str(m1),
+            "--add", str(extra_case),
+            "--out-dir", str(repo / "oracle_v2"),
+            "--manifest-out", str(m2),
+            "--note", "V2_CHAIN",
+            "--anchor-file", str(r2),
+            "--prev-anchor", str(r1),
+        )
+        self.assertEqual(res_ev.returncode, 0, res_ev.stderr)
+        m2_obj = json.loads(m2.read_text(encoding="utf-8"))
+        self.assertEqual(m2_obj["lineage"]["parent_root_hash"], s1["root_hash"])
+        res_v2_ok = self._run_py(SEAL_SCRIPT, "verify", "--manifest", str(m2), "--anchor-file", str(r2))
+        self.assertEqual(res_v2_ok.returncode, 0, res_v2_ok.stderr)
+
+        # Tampering predecessor receipt r1 breaks v2 anchor chain
+        r1_orig = r1.read_text(encoding="utf-8")
+        os.chmod(r1, stat.S_IREAD | stat.S_IWRITE)
+        r1.write_text(r1_orig + "\n", encoding="utf-8")
+        res_chain_bad = self._run_py(SEAL_SCRIPT, "verify", "--manifest", str(m2), "--anchor-file", str(r2))
+        self.assertEqual(res_chain_bad.returncode, 1)
+        self.assertIn("PREV_RECEIPT_TAMPERED", res_chain_bad.stderr)
+        r1.write_text(r1_orig, encoding="utf-8")
+
+        # Audit verdict rejects GREEN when anchor_verified=false or lean_verified=false
+        v_bad = self.tmp / "v_bad_v2.json"
+        v_bad.write_text(json.dumps({
+            "schema": "pulse-forge.audit-verdict.v1",
+            "tag": "V2_CHK",
+            "track": "formal",
+            "round": 1,
+            "created_at_utc": "2026-12-21T00:00:00Z",
+            "light": "GREEN",
+            "evidence_level": "L4",
+            "summary": "Check new invariants.",
+            "seal_verified": True,
+            "lean_verified": False,
+            "anchor_verified": False,
+            "blocking_issues": [],
+            "verified_claims": [],
+            "next_actions": [],
+        }), encoding="utf-8")
+        res_vb = self._run_py(AUDIT_VERDICT_SCRIPT, "validate", str(v_bad))
+        self.assertEqual(res_vb.returncode, 1)
+        self.assertIn("INCONSISTENT_GREEN_WITH_UNVERIFIED_LEAN", res_vb.stderr)
+        self.assertIn("INCONSISTENT_GREEN_WITH_UNVERIFIED_ANCHOR", res_vb.stderr)
+
+    def test_multi_backend_gemini_openai_compat_and_custom_cmd(self) -> None:
+        import http.server
+        import threading
+
+        lab = self.tmp / "hetero_lab"
+        lab.mkdir()
+        crystal = self.tmp / "CRYSTAL.md"
+        crystal.write_text("# Heterogeneous Test\n", encoding="utf-8")
+
+        # 1. Gemini CLI stub (help + stream-json + resume)
+        gem_stub = self.tmp / "stub_gemini.py"
+        gem_stub.write_text(
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if '--help' in args:\n"
+            "    print('--output-format stream-json --approval-mode --yolo')\n"
+            "    sys.exit(0)\n"
+            "sid = args[args.index('--resume') + 1] if '--resume' in args else 'gem-sess-12345'\n"
+            "prompt = sys.stdin.read().strip()\n"
+            "print(json.dumps({'type': 'init', 'session_id': sid}))\n"
+            "print(json.dumps({'type': 'message', 'role': 'assistant', 'content': f'gemini reply: {prompt}'}))\n"
+            "print(json.dumps({'type': 'result', 'stats': {'input_tokens': 11, 'output_tokens': 7}}))\n",
+            encoding="utf-8",
+        )
+        res_g1 = self._run_py(
+            INVOKE_MULTI_SCRIPT,
+            "--backend", "gemini",
+            "--role", "spark",
+            "--tag", "G_T1",
+            "--lab-root", str(lab),
+            "--crystal-files", str(crystal),
+            "--prompt", "Hello Gemini",
+            "--backend-bin", str(gem_stub),
+        )
+        self.assertEqual(res_g1.returncode, 0, res_g1.stderr)
+        self.assertIn("PULSEFORGE_SESSION_ID=gem-sess-12345", res_g1.stdout)
+        self.assertIn("gemini reply: Hello Gemini", res_g1.stdout)
+
+        # 2. Local OpenAI-compatible HTTP server (verifies history resume & zero key leakage)
+        seen_bodies: list[dict[str, object]] = []
+        secret_key = "sk-test-secret-do-not-leak"
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen_bodies.append(body)
+                assert self.headers.get("Authorization") == f"Bearer {secret_key}"
+                reply = f"http-ok turns={len(body['messages'])}"
+                resp = json.dumps({
+                    "choices": [{"message": {"role": "assistant", "content": reply}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 5},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            env = os.environ.copy()
+            env["TEST_PF_API_KEY"] = secret_key
+            r_h1 = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(INVOKE_MULTI_SCRIPT),
+                    "--backend", "openai-compat",
+                    "--api-base", f"http://127.0.0.1:{port}/v1",
+                    "--api-key-env", "TEST_PF_API_KEY",
+                    "--model", "local-test-model",
+                    "--role", "solver",
+                    "--tag", "HTTP_T1",
+                    "--lab-root", str(lab),
+                    "--prompt", "Turn one",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(r_h1.returncode, 0, r_h1.stderr)
+            self.assertIn("http-ok turns=1", r_h1.stdout)
+            meta_h1 = json.loads((lab / "logs" / "session_HTTP_T1.json").read_text(encoding="utf-8"))
+            sid_h = meta_h1["session_id"]
+
+            r_h2 = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(INVOKE_MULTI_SCRIPT),
+                    "--backend", "openai-compat",
+                    "--api-base", f"http://127.0.0.1:{port}/v1",
+                    "--api-key-env", "TEST_PF_API_KEY",
+                    "--model", "local-test-model",
+                    "--role", "solver",
+                    "--tag", "HTTP_T2",
+                    "--lab-root", str(lab),
+                    "--resume-session-id", sid_h,
+                    "--prompt", "Turn two",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(r_h2.returncode, 0, r_h2.stderr)
+            self.assertIn("http-ok turns=3", r_h2.stdout)
+            self.assertEqual(len(seen_bodies), 2)
+            # Secret API key must NEVER appear in logs, session JSON, or stdout/stderr
+            self.assertNotIn(secret_key, r_h1.stdout + r_h1.stderr + r_h2.stdout + r_h2.stderr)
+            for fn in ("session_HTTP_T1.json", "stream_HTTP_T1.jsonl", "stderr_HTTP_T1.log", "final_HTTP_T1.md",
+                       "session_HTTP_T2.json", "stream_HTTP_T2.jsonl", "stderr_HTTP_T2.log", "final_HTTP_T2.md"):
+                content = (lab / "logs" / fn).read_text(encoding="utf-8")
+                self.assertNotIn(secret_key, content, f"API key leaked into {fn}")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 3. custom-cmd backend with placeholders
+        cust_stub = self.tmp / "stub_custom.py"
+        cust_stub.write_text(
+            "import pathlib, sys\n"
+            "pf, ff, tag = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            "txt = pathlib.Path(pf).read_text(encoding='utf-8').strip()\n"
+            "pathlib.Path(ff).write_text(f'custom[{tag}]: {txt}\\n', encoding='utf-8')\n"
+            "print('custom-done')\n",
+            encoding="utf-8",
+        )
+        cmd_tmpl = f'"{sys.executable}" -B -X utf8 "{cust_stub}" "{{prompt_file}}" "{{final_file}}" "{{tag}}"'
+        res_c = self._run_py(
+            INVOKE_MULTI_SCRIPT,
+            "--backend", "custom-cmd",
+            "--backend-cmd", cmd_tmpl,
+            "--role", "solver",
+            "--tag", "CUST_T1",
+            "--lab-root", str(lab),
+            "--prompt", "Ping custom",
+        )
+        self.assertEqual(res_c.returncode, 0, res_c.stderr)
+        self.assertIn("custom[CUST_T1]: Ping custom", res_c.stdout)
+
+        # 4. Heterogeneous dialectic_spark (codex vs gemini) + pulse_status dashboard
+        codex_stub = _make_stub_codex(self.tmp, "modern")
+        res_dia = self._run_py(
+            DIALECTIC_SPARK_SCRIPT,
+            "--track", "formal",
+            "--tag", "HET_DIA",
+            "--lab-root", str(lab),
+            "--crystal-files", str(crystal),
+            "--pro-backend", "codex",
+            "--pro-bin", str(codex_stub),
+            "--anti-backend", "gemini",
+            "--anti-bin", str(gem_stub),
+        )
+        self.assertEqual(res_dia.returncode, 0, res_dia.stderr)
+        dia_sum = json.loads((lab / "_sparks" / "dialectic_HET_DIA_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual({s["backend"] for s in dia_sum["sides"]}, {"codex", "gemini"})
+
+        res_st = self._run_py(PULSE_STATUS_SCRIPT, str(lab), "--json")
+        self.assertEqual(res_st.returncode, 0, res_st.stderr)
+        st = json.loads(res_st.stdout)
+        seen_backends = {s["backend"] for s in st["sessions"]}
+        self.assertTrue({"codex", "gemini", "openai-compat", "custom-cmd"}.issubset(seen_backends))
+
+    def test_verify_lean_static_and_compiler_gate(self) -> None:
+        # 1. Clean file with nested block comments, line comments, strings, and prime identifiers
+        clean_lean = self.tmp / "Clean.lean"
+        clean_lean.write_text(
+            "/- outer /- sorry admit unsafe native_decide -/ still comment -/\n"
+            "-- axiom evil : False\n"
+            'def msg : String := "sorry admit native_decide unsafe"\n'
+            "def add_prime (h' : Nat) (x'' : Nat) : Nat := h' + x''\n"
+            "theorem ok_thm (h' : Nat) : add_prime h' 0 = h' := by rfl\n",
+            encoding="utf-8",
+        )
+        res_clean = self._run_py(VERIFY_LEAN_SCRIPT, str(clean_lean), "--static-only")
+        self.assertEqual(res_clean.returncode, 0, res_clean.stderr)
+        rep_clean = json.loads(res_clean.stdout)
+        self.assertEqual(rep_clean["status"], "PASS")
+        self.assertFalse(rep_clean["compiler_checked"])
+        self.assertEqual(rep_clean["static_violations"], [])
+
+        # 2. All 7 forbidden static rules detected accurately with line numbers
+        dirty_lean = self.tmp / "Dirty.lean"
+        dirty_lean.write_text(
+            "axiom bad_ax : False\n"
+            "theorem t1 : True := by sorry\n"
+            "theorem t2 : True := by admit\n"
+            "theorem t3 : True := by native_decide\n"
+            "unsafe def u : Nat := 0\n"
+            '@[implemented_by u] def f : Nat := 0\n'
+            "set_option debug.skipKernelTC true\n",
+            encoding="utf-8",
+        )
+        res_dirty = self._run_py(VERIFY_LEAN_SCRIPT, str(dirty_lean), "--static-only")
+        self.assertEqual(res_dirty.returncode, 1)
+        rules_hit = {v["rule"] for v in json.loads(res_dirty.stderr)["static_violations"]}
+        self.assertEqual(
+            rules_hit,
+            {"CUSTOM_AXIOM", "SORRY", "ADMIT", "NATIVE_DECIDE", "UNSAFE_KEYWORD", "EXTERN_OR_IMPLEMENTED_BY", "SKIP_KERNEL_TC"},
+        )
+
+        # 3. Compiler + `#print axioms` stub for lean (single_file) and lake (lake_project)
+        lean_stub = self.tmp / "stub_lean.py"
+        lean_stub.write_text(
+            "import pathlib, sys\n"
+            "txt = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')\n"
+            "if 'FAIL_COMPILE' in txt:\n"
+            "    print('type mismatch', file=sys.stderr)\n"
+            "    sys.exit(1)\n"
+            "if '#print axioms thm_std' in txt:\n"
+            "    print(\"'thm_std' depends on axioms: [propext, Classical.choice, Quot.sound]\")\n"
+            "if '#print axioms thm_zero' in txt:\n"
+            "    print(\"'thm_zero' does not depend on any axioms\")\n"
+            "if '#print axioms thm_sorry' in txt:\n"
+            "    print(\"'thm_sorry' depends on axioms: [propext, sorryAx]\")\n"
+            "if '#print axioms thm_reduce' in txt:\n"
+            "    print(\"'thm_reduce' depends on axioms: [Lean.ofReduceBool]\")\n"
+            "if '#print axioms thm_custom' in txt:\n"
+            "    print(\"'thm_custom' depends on axioms: [MyCustomAxiom]\")\n",
+            encoding="utf-8",
+        )
+
+        # Allowed + zero-axiom theorems PASS
+        res_ok = self._run_py(
+            VERIFY_LEAN_SCRIPT, str(clean_lean),
+            "--lean-bin", str(lean_stub),
+            "--theorems", "thm_std", "thm_zero",
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertTrue(json.loads(res_ok.stdout)["compiler_checked"])
+
+        # Disallowed axioms & unchecked theorem FAIL
+        for bad_thm, expected_key in (
+            ("thm_sorry", "sorryAx"),
+            ("thm_reduce", "Lean.ofReduceBool"),
+            ("thm_custom", "MyCustomAxiom"),
+            ("thm_missing", "THEOREM_NOT_CHECKED"),
+        ):
+            r_bad = self._run_py(
+                VERIFY_LEAN_SCRIPT, str(clean_lean),
+                "--lean-bin", str(lean_stub),
+                "--theorems", bad_thm,
+            )
+            self.assertEqual(r_bad.returncode, 1)
+            self.assertIn(expected_key, r_bad.stderr)
+
+        # Missing lean binary fails loudly (never silently passes)
+        res_miss = self._run_py(
+            VERIFY_LEAN_SCRIPT, str(clean_lean),
+            "--lean-bin", str(self.tmp / "nonexistent_lean_exe"),
+        )
+        self.assertEqual(res_miss.returncode, 1)
+        self.assertIn("LEAN_TOOLCHAIN_NOT_FOUND", res_miss.stderr)
+
+        # Lake project mode with --cold-build
+        lake_proj = self.tmp / "lake_demo"
+        lake_proj.mkdir()
+        (lake_proj / "lakefile.toml").write_text('name = "Demo"\n[[lean_lib]]\nname = "Demo"\n', encoding="utf-8")
+        (lake_proj / "Demo.lean").write_text("theorem ok : True := trivial\n", encoding="utf-8")
+        lake_stub = self.tmp / "stub_lake.py"
+        lake_stub.write_text(
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['clean'] or args == ['build']:\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['env', 'lean']:\n"
+            "    print(\"'ok' depends on axioms: [propext]\")\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        report_out = lake_proj / "lean_verify_demo.json"
+        res_lake = self._run_py(
+            VERIFY_LEAN_SCRIPT, str(lake_proj),
+            "--lake-bin", str(lake_stub),
+            "--cold-build",
+            "--theorems", "ok",
+            "--out", str(report_out),
+        )
+        self.assertEqual(res_lake.returncode, 0, res_lake.stderr)
+        self.assertTrue(report_out.is_file())
+        self.assertEqual(json.loads(report_out.read_text(encoding="utf-8"))["mode"], "lake_project")
+        # pulse_status.py detects lean_verify_*.json
+        res_lps = self._run_py(PULSE_STATUS_SCRIPT, str(lake_proj), "--json")
+        self.assertEqual(res_lps.returncode, 0, res_lps.stderr)
+        self.assertEqual(json.loads(res_lps.stdout)["lean_status"], "PASS")
 
 
 if __name__ == "__main__":

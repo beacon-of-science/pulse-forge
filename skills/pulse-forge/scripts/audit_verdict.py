@@ -78,6 +78,13 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
     if type(seal_verified) is not bool:
         errors.append("'seal_verified' must be a boolean.")
 
+    lean_verified = data.get("lean_verified")
+    if "lean_verified" in data and lean_verified is not None and type(lean_verified) is not bool:
+        errors.append("'lean_verified' must be a boolean when provided.")
+    anchor_verified = data.get("anchor_verified")
+    if "anchor_verified" in data and anchor_verified is not None and type(anchor_verified) is not bool:
+        errors.append("'anchor_verified' must be a boolean when provided.")
+
     issues = data.get("blocking_issues")
     open_counts: dict[str, int] = collections.Counter({s: 0 for s in VALID_SEVERITIES})
     open_high = 0
@@ -120,6 +127,10 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
     # Hard consistency invariants
     if light == "GREEN" and seal_verified is False:
         errors.append("INCONSISTENT_GREEN_WITH_UNVERIFIED_SEAL: light='GREEN' requires seal_verified=true.")
+    if light == "GREEN" and lean_verified is False:
+        errors.append("INCONSISTENT_GREEN_WITH_UNVERIFIED_LEAN: light='GREEN' requires lean_verified=true when provided.")
+    if light == "GREEN" and anchor_verified is False:
+        errors.append("INCONSISTENT_GREEN_WITH_UNVERIFIED_ANCHOR: light='GREEN' requires anchor_verified=true when provided.")
     if light == "GREEN" and open_high > 0:
         errors.append(
             f"INCONSISTENT_GREEN_WITH_OPEN_BLOCKER: light='GREEN' forbidden while {open_high} OPEN P0/P1 issue(s) remain."
@@ -134,6 +145,8 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
         "light": light,
         "evidence_level": level,
         "seal_verified": seal_verified,
+        "lean_verified": lean_verified,
+        "anchor_verified": anchor_verified,
         "open_counts": {s: open_counts[s] for s in VALID_SEVERITIES},
         "open_total": sum(open_counts.values()),
         "open_p0_p1": open_high,

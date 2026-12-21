@@ -5,7 +5,7 @@ Parallel adversarial clean-room spark launcher for PulseForge v1.2.
 
 Zero third-party dependencies (Python 3.10+ stdlib only).
 Spawns two physically isolated clean-room `spark` sessions concurrently via
-`invoke_research_codex.py`:
+`invoke_research.py` (supports heterogeneous `--pro-backend` / `--anti-backend`):
   - `--track formal`: `prover` (`<TAG>_PRO`) vs `refuter` (`<TAG>_REF`)
   - `--track empirical`: `proposer` (`<TAG>_PRO`) vs `confounder-hunter` (`<TAG>_CON`)
 
@@ -62,6 +62,9 @@ def _build_side_cmd(
     stance: str,
     side_tag: str,
     prompt_text: str,
+    side_backend: str,
+    side_model: str,
+    side_bin: str,
 ) -> list[str]:
     cmd: list[str] = [
         sys.executable,
@@ -69,6 +72,8 @@ def _build_side_cmd(
         "-X",
         "utf8",
         str(invoke_script),
+        "--backend",
+        side_backend,
         "--role",
         "spark",
         "--stance",
@@ -84,8 +89,8 @@ def _build_side_cmd(
         "--sandbox",
         args.sandbox,
     ]
-    if args.model:
-        cmd.extend(["--model", args.model])
+    if side_model:
+        cmd.extend(["--model", side_model])
     if args.reasoning_effort:
         cmd.extend(["--reasoning-effort", args.reasoning_effort])
     if args.bypass_sandbox:
@@ -96,8 +101,14 @@ def _build_side_cmd(
         cmd.extend(["--max-minutes", str(args.max_minutes)])
     if args.idle_timeout > 0:
         cmd.extend(["--idle-timeout", str(args.idle_timeout)])
-    if args.codex_bin:
-        cmd.extend(["--codex-bin", args.codex_bin])
+    if side_bin:
+        cmd.extend(["--backend-bin", side_bin])
+    if args.api_base:
+        cmd.extend(["--api-base", args.api_base])
+    if args.api_key_env:
+        cmd.extend(["--api-key-env", args.api_key_env])
+    if args.backend_cmd:
+        cmd.extend(["--backend-cmd", args.backend_cmd])
     if args.dry_run:
         cmd.append("--dry-run")
     return cmd
@@ -128,14 +139,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--crystal-files", nargs="+", required=True)
     parser.add_argument("--pro-prompt", default="")
     parser.add_argument("--anti-prompt", default="")
+    parser.add_argument("--backend", default="codex", choices=("codex", "gemini", "openai-compat", "custom-cmd"))
+    parser.add_argument("--pro-backend", default="", choices=("", "codex", "gemini", "openai-compat", "custom-cmd"))
+    parser.add_argument("--anti-backend", default="", choices=("", "codex", "gemini", "openai-compat", "custom-cmd"))
     parser.add_argument("--model", default="")
+    parser.add_argument("--pro-model", default="")
+    parser.add_argument("--anti-model", default="")
     parser.add_argument("--reasoning-effort", default="")
     parser.add_argument("--sandbox", default="workspace-write", choices=("read-only", "workspace-write", "danger-full-access"))
     parser.add_argument("--bypass-sandbox", action="store_true")
     parser.add_argument("--allow-ai-identity", action="store_true")
     parser.add_argument("--max-minutes", type=float, default=0.0)
     parser.add_argument("--idle-timeout", type=int, default=0)
-    parser.add_argument("--codex-bin", default="")
+    parser.add_argument("--backend-bin", default="")
+    parser.add_argument("--pro-bin", default="")
+    parser.add_argument("--anti-bin", default="")
+    parser.add_argument("--codex-bin", default="", help="Legacy alias for --backend-bin.")
+    parser.add_argument("--api-base", default="")
+    parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
+    parser.add_argument("--backend-cmd", default="")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -151,20 +173,38 @@ def main(argv: list[str] | None = None) -> int:
     lab_root = pathlib.Path(args.lab_root).resolve()
     sparks_dir = lab_root / "_sparks"
     sparks_dir.mkdir(parents=True, exist_ok=True)
-    invoke_script = pathlib.Path(__file__).resolve().parent / "invoke_research_codex.py"
+    invoke_script = pathlib.Path(__file__).resolve().parent / "invoke_research.py"
 
     cfg = DEFAULT_PROMPTS[args.track]
     pro_stance, pro_suf, pro_default = cfg["pro"]
     anti_stance, anti_suf, anti_default = cfg["anti"]
 
+    base_bin = args.backend_bin or args.codex_bin
+    pro_backend = args.pro_backend or args.backend
+    anti_backend = args.anti_backend or args.backend
+    pro_model = args.pro_model or args.model
+    anti_model = args.anti_model or args.model
+    pro_bin = args.pro_bin or base_bin
+    anti_bin = args.anti_bin or base_bin
+
     sides_spec = [
-        (pro_stance, f"{args.tag}_{pro_suf}", args.pro_prompt or pro_default),
-        (anti_stance, f"{args.tag}_{anti_suf}", args.anti_prompt or anti_default),
+        (pro_stance, f"{args.tag}_{pro_suf}", args.pro_prompt or pro_default, pro_backend, pro_model, pro_bin),
+        (anti_stance, f"{args.tag}_{anti_suf}", args.anti_prompt or anti_default, anti_backend, anti_model, anti_bin),
     ]
 
-    procs: list[tuple[str, str, subprocess.Popen[str]]] = []
-    for stance, side_tag, prompt_text in sides_spec:
-        cmd = _build_side_cmd(invoke_script, args, lab_root, stance, side_tag, prompt_text)
+    procs: list[tuple[str, str, str, str, subprocess.Popen[str]]] = []
+    for stance, side_tag, prompt_text, side_backend, side_model, side_bin in sides_spec:
+        cmd = _build_side_cmd(
+            invoke_script,
+            args,
+            lab_root,
+            stance,
+            side_tag,
+            prompt_text,
+            side_backend,
+            side_model,
+            side_bin,
+        )
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -173,11 +213,11 @@ def main(argv: list[str] | None = None) -> int:
             encoding="utf-8",
             errors="replace",
         )
-        procs.append((stance, side_tag, proc))
+        procs.append((stance, side_tag, side_backend, side_model, proc))
 
     sides_out: list[dict[str, Any]] = []
     any_failed = False
-    for stance, side_tag, proc in procs:
+    for stance, side_tag, side_backend, side_model, proc in procs:
         stdout_txt, stderr_txt = proc.communicate()
         rc = proc.returncode
         if rc != 0:
@@ -187,6 +227,8 @@ def main(argv: list[str] | None = None) -> int:
             {
                 "stance": stance,
                 "tag": side_tag,
+                "backend": meta.get("backend", side_backend) if meta else side_backend,
+                "model": meta.get("model", side_model or "<config.toml default>") if meta else (side_model or "<config.toml default>"),
                 "exit_code": rc,
                 "state": meta.get("state") if meta else ("COMPLETED" if rc == 0 else "FAILED"),
                 "work_dir": meta.get("work_dir") if meta else None,
@@ -196,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
         if stderr_txt.strip():
-            print(f"[{side_tag}:{stance}] {stderr_txt.strip()}", file=sys.stderr)
+            print(f"[{side_tag}:{stance}:{side_backend}] {stderr_txt.strip()}", file=sys.stderr)
 
     summary_path = sparks_dir / f"dialectic_{args.tag}_summary.json"
     summary = {

@@ -21,7 +21,7 @@
 ### 第一拍：冻结切分、立干净强基线、写结晶稿
 
 1. 使用 `init_lab.py <lab_dir> --track empirical` 初始化目录。
-2. 确定唯一合法的防泄漏切分文件（CSV/TSV/JSON），运行 `seal_split.py seal ... --set-readonly` 校验零交集/严格时间单向性并锁定 SHA-256（多折 GroupKFold / LOSO 表可加 `--fold-col fold`，时序滚动折可加 `--ordered-folds`）；将评测脚本与冻结数据目录用 `seal_oracle.py seal ... --set-readonly` 一并上锁。
+2. 确定唯一合法的防泄漏切分文件（CSV/TSV/JSON），运行 `seal_split.py seal ... --set-readonly` 校验零交集/严格时间单向性并锁定 SHA-256 与确定性 `root_hash`（多折 GroupKFold / LOSO 表可加 `--fold-col fold`，时序滚动折可加 `--ordered-folds`，推荐加 `--anchor-git` 与 `--anchor-file` 生成防回溯只读回执）；将评测脚本与冻结数据目录用 `seal_oracle.py seal ... --set-readonly` 一并上锁。
 3. 先跑一个简单、无泄漏的强基线（例如线性模型、树模型或经典轻量神经网络），记录多种子均值 ± 标准差及失败分组特征，写入 1–2 页纯实验说明 `CRYSTAL_stage0.md`（不塞入冗长训练源码）。
 
 ### 第二拍：净室 `spark`（Mode B）
@@ -44,4 +44,4 @@
    - **Confounder-only 负控**（若数据含设备/批次/采样率等潜在混杂变量）：仅用混杂变量训练模型，揭示捷径学习风险。
    - **预测塌缩与极简基线检查**：若采用被试内无标签标准化等依赖多窗统计的变换，须补充“仅减均值”最小对照及 `eval_controls.py collapse-check`（如单窗推理是否退化为常数预测）。
 4. **过外部只读考卷**：实测运行 `sealed_oracle/eval_oracle.py` 并通过 `seal_oracle.py` / `seal_split.py` 前后双重核验。
-5. **交由独立 `auditor` 按 [auditor_empirical_rubric.md](./auditor_empirical_rubric.md) 审计**，亮绿灯才算实验结论成立。
+5. **交由独立 `auditor`（建议用异构 `--backend` 跨模型互审）按 [auditor_empirical_rubric.md](./auditor_empirical_rubric.md) 审计**，亮绿灯才算实验结论成立。
