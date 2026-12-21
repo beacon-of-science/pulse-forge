@@ -47,6 +47,21 @@ flowchart LR
 
 ---
 
+## Real run: four beats on a graph theory problem
+
+We ran the full loop end-to-end on the **exact independence number $\alpha(C_n(1, d))$** of circulant graphs ($n \ge 4,\; 2 \le d \le \lfloor n/2 \rfloor$):
+
+| Beat | What actually happened |
+| --- | --- |
+| **1. Distill & lock oracle** | Seeded 5 deliberate errors in the problem note's example table; built 417 dual-verified ground-truth cases in a read-only, SHA-256 sealed oracle. |
+| **2. Clean-room Spark** | Independently caught all 5 errors by brute force, derived a unified exact formula, caught missing-candidate counterexamples at `(16, 6)` and `(20, 8)` via a negative control, and jumped to 2D Gauss lattice reduction in $O(\log n)$ arithmetic steps. |
+| **3. Check prior art** | Found prior work by Xu et al. (2009) and Carotenuto et al. (2026, $O(n)$ algorithm) and clearly separated existing results from the new algorithmic reduction. |
+| **4. Solver + Independent Auditor** | The solver tightened the search to at most 2 lattice lines (8 candidates) and passed the sealed oracle **417/417 in 1.22 ms**. A separate auditor wrote its own checks across all 841 graphs with $n \le 60$, 12,033 dual orientations, and up to 4,096-bit integers, awarding **Green Light (L3)**—while still catching a regression blind spot on trillion-scale cases, flagging an unjustified "optimal" claim in our own screening doc, and proving a tighter 1-line (4-candidate) bound for value-only queries. |
+
+A final `seal_oracle.py verify` confirmed zero bytes changed in the oracle throughout the entire run.
+
+---
+
 ## 3-minute setup
 
 ### 1. Prerequisites
