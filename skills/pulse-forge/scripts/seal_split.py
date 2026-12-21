@@ -9,8 +9,10 @@ Supports CSV, TSV, and JSON (list of record dicts).
 Subcommands:
   - `seal`: validates split disjointness (sample IDs, group keys such as
     subject_id / patient_id / scaffold_id / homology_cluster / device_id, and
-    optional chronological ordering), records distribution metadata & SHA-256,
-    and optionally marks the split file read-only (`--set-readonly`).
+    optional chronological ordering), supports both single-split tables and
+    multi-fold CV tables (`--fold-col` / `--ordered-folds`), records
+    distribution metadata & SHA-256, and optionally marks the split file
+    read-only (`--set-readonly`).
   - `verify`: verifies SHA-256 integrity AND re-runs all leakage assertions
     against the manifest JSON. Exit code 0 on PASS, 1 on FAIL.
 """
@@ -256,6 +258,353 @@ def validate_splits(
     return errors, stats
 
 
+def _fold_sort_key(fold_id: str) -> tuple[int, float, str]:
+    try:
+        return (0, float(fold_id), fold_id)
+    except ValueError:
+        return (1, 0.0, fold_id)
+
+
+def _validate_time_column(
+    rows_by_bucket: dict[str, list[dict[str, Any]]],
+    ordered_keys: list[str],
+    time_col: str,
+    enforce_order: bool,
+    errors: list[str],
+) -> dict[str, dict[str, Any]]:
+    time_vals: dict[str, list[float]] = collections.defaultdict(list)
+    time_raw_bounds: dict[str, dict[str, Any]] = {}
+    time_kinds: set[str] = set()
+
+    for key in ordered_keys:
+        for idx, row in enumerate(rows_by_bucket.get(key, []), start=1):
+            raw_t = row.get(time_col, "")
+            try:
+                kind, t_num = parse_time_value(raw_t)
+                time_kinds.add(kind)
+                time_vals[key].append(t_num)
+                raw_s = str(raw_t).strip()
+                cur = time_raw_bounds.get(key)
+                if cur is None:
+                    time_raw_bounds[key] = {"min_raw": raw_s, "max_raw": raw_s, "_min": t_num, "_max": t_num}
+                else:
+                    if t_num < cur["_min"]:
+                        cur["_min"] = t_num
+                        cur["min_raw"] = raw_s
+                    if t_num > cur["_max"]:
+                        cur["_max"] = t_num
+                        cur["max_raw"] = raw_s
+            except ValueError as exc:
+                errors.append(f"Invalid time value '{raw_t}' in bucket '{key}' row {idx}: {exc}")
+
+    if len(time_kinds) > 1:
+        errors.append(f"Mixed time formats in '{time_col}': {sorted(time_kinds)}")
+
+    time_ranges: dict[str, dict[str, Any]] = {}
+    for key in ordered_keys:
+        vals = time_vals.get(key, [])
+        if vals:
+            b = time_raw_bounds[key]
+            time_ranges[key] = {
+                "min": b["min_raw"],
+                "max": b["max_raw"],
+                "min_num": min(vals),
+                "max_num": max(vals),
+            }
+
+    if enforce_order:
+        for i in range(len(ordered_keys) - 1):
+            earlier, later = ordered_keys[i], ordered_keys[i + 1]
+            if earlier in time_ranges and later in time_ranges:
+                max_e = time_ranges[earlier]["max_num"]
+                min_l = time_ranges[later]["min_num"]
+                if not (max_e < min_l):
+                    errors.append(
+                        f"TIME_LEAKAGE on '{time_col}': max({earlier})={time_ranges[earlier]['max']} "
+                        f"is not strictly earlier than min({later})={time_ranges[later]['min']}"
+                    )
+    return time_ranges
+
+
+def validate_explicit_folds(
+    rows: list[dict[str, Any]],
+    columns: list[str],
+    fold_col: str,
+    split_col: str,
+    id_col: str = "",
+    group_col: str = "",
+    time_col: str = "",
+    label_col: str = "",
+    train_name: str = "train",
+    val_name: str = "val",
+    test_name: str = "test",
+) -> tuple[list[str], dict[str, Any]]:
+    errors: list[str] = []
+    if not rows:
+        errors.append("Split file contains zero rows.")
+        return errors, {}
+
+    required = [fold_col, split_col]
+    for opt in (id_col, group_col, time_col, label_col):
+        if opt:
+            required.append(opt)
+    missing_cols = [c for c in required if c not in columns]
+    if missing_cols:
+        errors.append(f"Missing required column(s): {missing_cols}")
+        return errors, {}
+
+    by_fold: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for idx, row in enumerate(rows, start=1):
+        fv = str(row.get(fold_col, "")).strip()
+        if not fv:
+            errors.append(f"Row {idx} has empty fold value in column '{fold_col}'.")
+            continue
+        by_fold[fv].append(row)
+
+    ordered_folds = sorted(by_fold.keys(), key=_fold_sort_key)
+    if len(ordered_folds) < 2:
+        errors.append(f"Multi-fold CV requires at least 2 distinct folds in '{fold_col}', found {len(ordered_folds)}.")
+
+    fold_stats: dict[str, Any] = {}
+    fold_counts: dict[str, int] = {}
+    for fv in ordered_folds:
+        f_rows = by_fold[fv]
+        fold_counts[fv] = len(f_rows)
+        f_errors, f_stats = validate_splits(
+            rows=f_rows,
+            columns=columns,
+            split_col=split_col,
+            id_col=id_col,
+            group_col=group_col,
+            time_col=time_col,
+            label_col=label_col,
+            train_name=train_name,
+            val_name=val_name,
+            test_name=test_name,
+        )
+        for fe in f_errors:
+            errors.append(f"[fold={fv}] {fe}")
+        fold_stats[fv] = f_stats
+
+    stats: dict[str, Any] = {
+        "cv_mode": "explicit_folds",
+        "row_count": len(rows),
+        "columns": columns,
+        "fold_count": len(ordered_folds),
+        "fold_counts": fold_counts,
+        "fold_stats": fold_stats,
+        "split_counts": {},
+        "group_counts": {},
+        "label_distribution": {},
+        "time_ranges": {},
+        "id_overlaps": {},
+        "group_overlaps": {},
+        "warnings": [],
+    }
+    return errors, stats
+
+
+def validate_fold_assignment(
+    rows: list[dict[str, Any]],
+    columns: list[str],
+    fold_col: str,
+    id_col: str = "",
+    group_col: str = "",
+    time_col: str = "",
+    label_col: str = "",
+    ordered_folds: bool = False,
+) -> tuple[list[str], dict[str, Any]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    if not rows:
+        errors.append("Split file contains zero rows.")
+        return errors, {}
+
+    required = [fold_col]
+    for opt in (id_col, group_col, time_col, label_col):
+        if opt:
+            required.append(opt)
+    missing_cols = [c for c in required if c not in columns]
+    if missing_cols:
+        errors.append(f"Missing required column(s): {missing_cols}")
+        return errors, {}
+
+    by_fold: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    fold_counts: dict[str, int] = collections.Counter()
+    id_to_folds: dict[str, set[str]] = collections.defaultdict(set)
+    seen_ids_global: dict[str, str] = {}
+    dup_ids: list[str] = []
+    group_to_folds: dict[str, set[str]] = collections.defaultdict(set)
+    fold_groups: dict[str, set[str]] = collections.defaultdict(set)
+    fold_label_dist: dict[str, dict[str, int]] = collections.defaultdict(lambda: collections.Counter())
+
+    for idx, row in enumerate(rows, start=1):
+        fv = str(row.get(fold_col, "")).strip()
+        if not fv:
+            errors.append(f"Row {idx} has empty fold value in column '{fold_col}'.")
+            continue
+        by_fold[fv].append(row)
+        fold_counts[fv] += 1
+
+        if id_col:
+            sid = str(row.get(id_col, "")).strip()
+            if not sid:
+                errors.append(f"Row {idx} has empty id value in column '{id_col}'.")
+            else:
+                if sid in seen_ids_global:
+                    dup_ids.append(f"{sid}({seen_ids_global[sid]},{fv})")
+                else:
+                    seen_ids_global[sid] = fv
+                id_to_folds[sid].add(fv)
+
+        if group_col:
+            gid = str(row.get(group_col, "")).strip()
+            if not gid:
+                errors.append(f"Row {idx} has empty group value in column '{group_col}'.")
+            else:
+                group_to_folds[gid].add(fv)
+                fold_groups[fv].add(gid)
+
+        if label_col:
+            lbl = str(row.get(label_col, "")).strip()
+            fold_label_dist[fv][lbl] += 1
+
+    fold_order = sorted(by_fold.keys(), key=_fold_sort_key)
+    if len(fold_order) < 2:
+        errors.append(f"Multi-fold CV requires at least 2 distinct folds in '{fold_col}', found {len(fold_order)}.")
+
+    id_overlaps: dict[str, list[str]] = {}
+    if id_col and dup_ids:
+        errors.append(f"SAMPLE_ID_LEAKAGE: duplicate sample ID(s) across/within folds (first 10): {dup_ids[:10]}")
+        for sid, fset in sorted(id_to_folds.items()):
+            if len(fset) > 1:
+                key = "&".join(sorted(fset, key=_fold_sort_key))
+                id_overlaps.setdefault(key, []).append(sid)
+
+    group_overlaps: dict[str, list[str]] = {}
+    if group_col:
+        leaked_groups = {gid: sorted(fset, key=_fold_sort_key) for gid, fset in group_to_folds.items() if len(fset) > 1}
+        if leaked_groups:
+            sample_items = [f"{g}:{fs}" for g, fs in sorted(leaked_groups.items())[:10]]
+            errors.append(
+                f"GROUP_LEAKAGE on '{group_col}': {len(leaked_groups)} group(s) span multiple folds, e.g. {sample_items}"
+            )
+            for gid, fs in sorted(leaked_groups.items()):
+                key = "&".join(fs)
+                group_overlaps.setdefault(key, []).append(gid)
+
+    time_ranges: dict[str, dict[str, Any]] = {}
+    if time_col:
+        time_ranges = _validate_time_column(
+            rows_by_bucket=by_fold,
+            ordered_keys=fold_order,
+            time_col=time_col,
+            enforce_order=ordered_folds,
+            errors=errors,
+        )
+
+    if label_col:
+        for fv in fold_order:
+            if len(fold_label_dist[fv]) < 2:
+                warnings.append(
+                    f"SINGLE_CLASS_FOLD: fold '{fv}' contains only {len(fold_label_dist[fv])} label class(es): "
+                    f"{dict(sorted(fold_label_dist[fv].items()))}"
+                )
+
+    fold_group_counts = {fv: len(fold_groups[fv]) for fv in fold_order} if group_col else {}
+    fold_label_out = {fv: dict(sorted(fold_label_dist[fv].items())) for fv in fold_order} if label_col else {}
+    fold_stats = {
+        fv: {
+            "row_count": fold_counts[fv],
+            "group_count": fold_group_counts.get(fv, 0) if group_col else None,
+            "label_distribution": fold_label_out.get(fv, {}) if label_col else {},
+            "time_range": time_ranges.get(fv) if time_col else None,
+        }
+        for fv in fold_order
+    }
+
+    stats: dict[str, Any] = {
+        "cv_mode": "fold_assignment",
+        "row_count": len(rows),
+        "columns": columns,
+        "fold_count": len(fold_order),
+        "fold_counts": {fv: fold_counts[fv] for fv in fold_order},
+        "fold_group_counts": fold_group_counts,
+        "fold_label_distribution": fold_label_out,
+        "fold_stats": fold_stats,
+        "split_counts": {},
+        "group_counts": fold_group_counts,
+        "label_distribution": fold_label_out,
+        "time_ranges": time_ranges,
+        "id_overlaps": id_overlaps,
+        "group_overlaps": group_overlaps,
+        "warnings": warnings,
+    }
+    return errors, stats
+
+
+def dispatch_validate(
+    rows: list[dict[str, Any]],
+    columns: list[str],
+    split_col: str,
+    fold_col: str = "",
+    ordered_folds: bool = False,
+    id_col: str = "",
+    group_col: str = "",
+    time_col: str = "",
+    label_col: str = "",
+    train_name: str = "train",
+    val_name: str = "val",
+    test_name: str = "test",
+) -> tuple[list[str], dict[str, Any]]:
+    if not fold_col:
+        errors, stats = validate_splits(
+            rows=rows,
+            columns=columns,
+            split_col=split_col,
+            id_col=id_col,
+            group_col=group_col,
+            time_col=time_col,
+            label_col=label_col,
+            train_name=train_name,
+            val_name=val_name,
+            test_name=test_name,
+        )
+        if stats:
+            stats.setdefault("cv_mode", "single_split")
+            stats.setdefault("fold_stats", {})
+        return errors, stats
+
+    valid_names = {train_name, val_name, test_name}
+    is_explicit = split_col in columns and any(
+        str(r.get(split_col, "")).strip() in valid_names for r in rows
+    )
+    if is_explicit:
+        return validate_explicit_folds(
+            rows=rows,
+            columns=columns,
+            fold_col=fold_col,
+            split_col=split_col,
+            id_col=id_col,
+            group_col=group_col,
+            time_col=time_col,
+            label_col=label_col,
+            train_name=train_name,
+            val_name=val_name,
+            test_name=test_name,
+        )
+    return validate_fold_assignment(
+        rows=rows,
+        columns=columns,
+        fold_col=fold_col,
+        id_col=id_col,
+        group_col=group_col,
+        time_col=time_col,
+        label_col=label_col,
+        ordered_folds=ordered_folds,
+    )
+
+
 def cmd_seal(args: argparse.Namespace) -> int:
     target = pathlib.Path(args.target).resolve()
     if not target.is_file():
@@ -264,10 +613,12 @@ def cmd_seal(args: argparse.Namespace) -> int:
 
     out_path = pathlib.Path(args.out).resolve()
     rows, columns = load_records(target)
-    errors, stats = validate_splits(
+    errors, stats = dispatch_validate(
         rows=rows,
         columns=columns,
         split_col=args.split_col,
+        fold_col=args.fold_col,
+        ordered_folds=bool(args.ordered_folds),
         id_col=args.id_col,
         group_col=args.group_col,
         time_col=args.time_col,
@@ -293,6 +644,8 @@ def cmd_seal(args: argparse.Namespace) -> int:
         "seed": args.seed,
         "config": {
             "split_col": args.split_col,
+            "fold_col": args.fold_col,
+            "ordered_folds": bool(args.ordered_folds),
             "id_col": args.id_col,
             "group_col": args.group_col,
             "time_col": args.time_col,
@@ -306,16 +659,22 @@ def cmd_seal(args: argparse.Namespace) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    summary = {
+    summary: dict[str, Any] = {
         "status": "SEALED",
         "schema": SCHEMA_VERSION,
+        "cv_mode": manifest.get("cv_mode", "single_split"),
         "target_file": str(target),
         "manifest": str(out_path),
         "row_count": manifest["row_count"],
-        "split_counts": manifest["split_counts"],
-        "group_counts": manifest["group_counts"],
+        "split_counts": manifest.get("split_counts", {}),
+        "group_counts": manifest.get("group_counts", {}),
         "readonly_applied": manifest["readonly_applied"],
     }
+    if manifest.get("cv_mode") != "single_split":
+        summary["fold_count"] = manifest.get("fold_count", 0)
+        summary["fold_counts"] = manifest.get("fold_counts", {})
+        if manifest.get("warnings"):
+            summary["warnings"] = manifest["warnings"]
     print(json.dumps(summary, ensure_ascii=False))
     return 0
 
@@ -348,10 +707,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     cfg = manifest.get("config", {})
     rows, columns = load_records(target)
-    leak_errors, _ = validate_splits(
+    leak_errors, _ = dispatch_validate(
         rows=rows,
         columns=columns,
         split_col=cfg.get("split_col", "split"),
+        fold_col=cfg.get("fold_col", ""),
+        ordered_folds=bool(cfg.get("ordered_folds", False)),
         id_col=cfg.get("id_col", ""),
         group_col=cfg.get("group_col", ""),
         time_col=cfg.get("time_col", ""),
@@ -366,6 +727,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     report = {
         "status": "PASS" if ok else "FAIL",
         "schema": SCHEMA_VERSION,
+        "cv_mode": manifest.get("cv_mode", "single_split"),
         "target_file": str(target),
         "manifest": str(manifest_path),
         "bytes": actual_bytes,
@@ -384,6 +746,8 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("target", help="CSV, TSV, or JSON split file.")
     ps.add_argument("--out", required=True, help="Output manifest JSON path.")
     ps.add_argument("--split-col", default="split")
+    ps.add_argument("--fold-col", default="", help="Optional multi-fold column (enables explicit_folds or fold_assignment CV validation).")
+    ps.add_argument("--ordered-folds", action="store_true", help="In fold_assignment mode with --time-col, enforce strict chronological order across folds.")
     ps.add_argument("--id-col", default="", help="Optional unique sample ID column to verify disjointness.")
     ps.add_argument("--group-col", default="", help="Optional group column (subject_id, scaffold_id, cluster_id, device_id, ...).")
     ps.add_argument("--time-col", default="", help="Optional timestamp/date column to enforce strict forward ordering.")

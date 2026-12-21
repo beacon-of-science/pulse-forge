@@ -27,5 +27,22 @@ jobs:
       - name: Run zero-dependency smoke tests
         run: python -B -X utf8 -m unittest discover -s tests -v
 
+      - name: Validate PowerShell orchestrator syntax (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path 'skills/pulse-forge/scripts/invoke_research_codex.ps1').Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+          Write-Host 'invoke_research_codex.ps1 AST OK'
+
       - name: Validate plugin.json
         run: python -B -X utf8 -c "import json, pathlib; json.loads(pathlib.Path('plugin.json').read_text(encoding='utf-8')); print('plugin.json OK')"

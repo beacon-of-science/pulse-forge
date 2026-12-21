@@ -21,7 +21,7 @@
 ### 第一拍：冻结切分、立干净强基线、写结晶稿
 
 1. 使用 `init_lab.py <lab_dir> --track empirical` 初始化目录。
-2. 确定唯一合法的防泄漏切分文件（CSV/TSV/JSON），运行 `seal_split.py seal ... --set-readonly` 校验零交集/严格时间单向性并锁定 SHA-256；将评测脚本与冻结数据目录用 `seal_oracle.py seal ... --set-readonly` 一并上锁。
+2. 确定唯一合法的防泄漏切分文件（CSV/TSV/JSON），运行 `seal_split.py seal ... --set-readonly` 校验零交集/严格时间单向性并锁定 SHA-256（多折 GroupKFold / LOSO 表可加 `--fold-col fold`，时序滚动折可加 `--ordered-folds`）；将评测脚本与冻结数据目录用 `seal_oracle.py seal ... --set-readonly` 一并上锁。
 3. 先跑一个简单、无泄漏的强基线（例如线性模型、树模型或经典轻量神经网络），记录多种子均值 ± 标准差及失败分组特征，写入 1–2 页纯实验说明 `CRYSTAL_stage0.md`（不塞入冗长训练源码）。
 
 ### 第二拍：净室 `spark`（Mode B）
@@ -39,8 +39,9 @@
 `solver` 交付必须同时满足：
 1. **严格隔离预处理**：归一化、滤波参数估计、过采样（SMOTE 等）、特征选择与阈值调优，一律仅在训练折（或严格定义的单样本/单无标签受试者内规则）上完成，严禁读取测试集标签或偷用跨测试集全局统计。
 2. **强基线 + 多种子 + 单变量消融**：至少跑多个固定随机种子（如 5 个）报均值 ± 标准差；每项改进做单变量消融对比。
-3. **必跑负控实验**：
-   - **Label Shuffle 负控**：随机打乱训练集标签后重跑完整训练流程，测试集 AUROC 应退化至随机附近（约 `0.5 ± 0.1`）；若异常偏高，立即排查泄漏或代码 Bug。
+3. **必跑负控实验（推荐使用 `scripts/eval_controls.py`）**：
+   - **双侧置换检验与 Label Shuffle 负控**：不要只用少量单侧阈值（例如 3 次 `mean AUROC <= 0.65` 会漏掉强反向捷径）。应跑足够次数（建议 `>= 5` 次完整重训，预测层置换建议 `>= 200` 次）并用 `eval_controls.py null-check` 检查双侧偏差 `|mean - 0.5| <= 0.15`，或用 `eval_controls.py permutation` 计算双侧经验 p 值并排查 `INVERSE_SHORTCUT_DETECTED`。
    - **Confounder-only 负控**（若数据含设备/批次/采样率等潜在混杂变量）：仅用混杂变量训练模型，揭示捷径学习风险。
+   - **预测塌缩与极简基线检查**：若采用被试内无标签标准化等依赖多窗统计的变换，须补充“仅减均值”最小对照及 `eval_controls.py collapse-check`（如单窗推理是否退化为常数预测）。
 4. **过外部只读考卷**：实测运行 `sealed_oracle/eval_oracle.py` 并通过 `seal_oracle.py` / `seal_split.py` 前后双重核验。
 5. **交由独立 `auditor` 按 [auditor_empirical_rubric.md](./auditor_empirical_rubric.md) 审计**，亮绿灯才算实验结论成立。

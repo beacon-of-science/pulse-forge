@@ -16,15 +16,21 @@
 - [x] **`scripts/pulse_status.py`**：只读实验室状态面板（会话状态、耗时、token 用量、实时 manifest 核验）。
 - [x] **`scripts/init_lab.py`**：支持 `--track formal` 与 `--track empirical` 一键初始化实验目录。
 - [x] **实证样板间**：`examples/empirical-biosignal/`（合成多受试者生理信号 + 批次混杂反转完整四拍实测记录）。
-- [ ] **理论数学样板间**：整理脱敏后的 `C_n(1, d)` 四拍样例补入 `examples/`。
+- [x] **理论数学样板间**：整理脱敏后的 `C_n(1, d)` 四拍样例补入 `examples/formal-circulant/`。
 
-## v1.2 — 辩证对抗闭环
+## v1.1.1 — 工程稳健化与实证负控工具化（已完成）
 
-- [ ] **双净室正反平行对撞**：
-  - 理论轨：`spark-prover` vs `spark-refuter`。
-  - 实证轨：`hypothesis-proposer` vs `confounder-hunter`。
-- [ ] **结构化审计裁决**：要求 `auditor` 同步输出 `audit_verdict.json`（灯色、`L1–L5` 等级、阻断项与可复现反例命令）。
-- [ ] **反例与失败样例滚雪球回流**：将已确认的真反例或泄漏检查追加封印进下一版只读考卷（`oracle_v2`），并按精确 `session_id` 驱动 `solver` 定向销账。
+- [x] **`scripts/seal_split.py` 多折 CV 支持**：新增 `--fold-col` 与 `--ordered-folds`，支持 `fold_assignment`（GroupKFold/LOSO）与 `explicit_folds` 逐折防泄漏校验。
+- [x] **`scripts/eval_controls.py`**：零依赖双侧置换检验（`permutation`）、双侧 Label-Shuffle 核验（`null-check`）与预测塌缩检测（`collapse-check`）。
+- [x] **`invoke_research_codex.ps1` 功能对齐**：同步 `-Stance`、`-MaxMinutes`、`-IdleTimeout` 与 `split-seal.v1` 自动分派，并在 CI 增加 Windows `.ps1` AST 语法检查与目录联接实测。
+
+## v1.2 — 辩证对抗闭环（已完成）
+
+- [x] **双净室正反平行对撞（`scripts/dialectic_spark.py`）**：
+  - 理论轨：`prover` vs `refuter`。
+  - 实证轨：`proposer` vs `confounder-hunter`。
+- [x] **结构化审计裁决（`scripts/audit_verdict.py`）**：要求 `auditor` 同步输出 `audit_verdict_<TAG>.json`（灯色、`L1–L5` 等级、阻断项与可复现反例命令），内置一致性校验与销账提示词生成。
+- [x] **反例与失败样例滚雪球回流（`scripts/evolve_oracle.py`）**：将已确认的真反例或泄漏检查追加封印进下一版只读考卷（`oracle_v2`），记录 `lineage` 并联动 `pulse_status.py` 汇总展示。
 
 ## v2.0 — 异构跨模型互审与生态扩展
 

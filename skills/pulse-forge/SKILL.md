@@ -61,11 +61,11 @@ description: >-
 # 初始化双轨实验目录骨架（--track formal 或 empirical）
 python3 -B -X utf8 "<SKILL_DIR>/scripts/init_lab.py" "<LAB_ROOT>" --track empirical --title "<课题标题>"
 
-# 只读汇总全部会话状态、耗时、token 用量与全部 manifest SHA-256 校验状态
+# 只读汇总全部会话状态（含 stance）、耗时、token 用量、manifest 核验（含 lineage）与审计裁决校验
 python3 -B -X utf8 "<SKILL_DIR>/scripts/pulse_status.py" "<LAB_ROOT>"
 ```
 
-### 3.1 封印与核验只读硬考卷（`seal_oracle.py` & `seal_split.py`）
+### 3.1 封印与核验只读硬考卷、多折切分与负控工具（`seal_oracle.py` / `seal_split.py` / `eval_controls.py`）
 
 运行 Python 时**严禁加 `-O`**（保留全部 `assert`）：
 
@@ -76,7 +76,7 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_oracle.py" \
   --out "<清单输出路径.json>" \
   --set-readonly
 
-# 2. 跨学科防泄漏数据切分校验并封印（支持 --group-col / --time-col / --id-col / --label-col）
+# 2. 跨学科防泄漏数据切分校验并封印（支持 --group-col / --time-col / --id-col / --label-col / --fold-col / --ordered-folds）
 python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_split.py" \
   seal "<splits.csv>" \
   --out "<MANIFEST_OUT>/split_manifest.json" \
@@ -85,9 +85,49 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_split.py" \
   --label-col label \
   --set-readonly
 
-# 3. 独立核验封存目录或切分清单（0=无篡改/无泄漏，1=异常）
+# 多折 GroupKFold / LOSO 校验并封印（按 fold 列逐折核验零泄漏）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_split.py" \
+  seal "<folds.csv>" \
+  --out "<MANIFEST_OUT>/cv_manifest.json" \
+  --fold-col fold \
+  --id-col sample_id \
+  --group-col subject_id \
+  --label-col label \
+  --set-readonly
+
+# 3. 零依赖实证负控工具（双侧置换检验、双侧 Label-Shuffle 核验、预测塌缩检测）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" permutation "<preds.csv>" --y-col y_true --score-col y_score --group-col subject_id --n-perms 200
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" null-check --scores 0.47 0.52 0.49 0.54 0.48
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" collapse-check --input-file "<preds.csv>" --score-col y_score
+
+# 4. 独立核验封存目录或切分清单（0=无篡改/无泄漏，1=异常）
 python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_oracle.py" verify "<考卷路径>" --manifest "<oracle_manifest.json>"
 python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_split.py" verify --manifest "<split_manifest.json>"
+```
+
+### 3.1b 辩证闭环工具（`dialectic_spark.py` / `audit_verdict.py` / `evolve_oracle.py`）
+
+```bash
+# 1. 并行双净室正反对撞（formal: prover vs refuter; empirical: proposer vs confounder-hunter）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/dialectic_spark.py" \
+  --track empirical \
+  --tag "DIALECTIC_S1" \
+  --lab-root "<LAB_ROOT>" \
+  --crystal-files "<LAB_ROOT>/CRYSTAL_stage0.md"
+
+# 2. 结构化审计裁决模板、校验与销账提示词生成
+python3 -B -X utf8 "<SKILL_DIR>/scripts/audit_verdict.py" template --track empirical --tag "AUDIT_EMP1" --out "<AUDIT_DIR>/audit_verdict_AUDIT_EMP1.json"
+python3 -B -X utf8 "<SKILL_DIR>/scripts/audit_verdict.py" validate "<AUDIT_DIR>/audit_verdict_AUDIT_EMP1.json"
+python3 -B -X utf8 "<SKILL_DIR>/scripts/audit_verdict.py" build-fix-prompt --verdict "<AUDIT_DIR>/audit_verdict_AUDIT_EMP1.json" --oracle-manifest "<MANIFEST_OUT>/oracle_v2.json" --out "<LAB_ROOT>/fix_prompt_r2.md"
+
+# 3. 考卷单调进化封印（保留 oracle_v1 只读不动，追加新反例封印为 oracle_v2 并写 lineage）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/evolve_oracle.py" \
+  --base-manifest "<MANIFEST_OUT>/oracle_v1.json" \
+  --add "<new_counterexample.py>" \
+  --out-dir "<LAB_ROOT>/sealed_oracle_v2" \
+  --manifest-out "<MANIFEST_OUT>/oracle_v2.json" \
+  --note "Added counterexamples from AUDIT_EMP1" \
+  --set-readonly
 ```
 
 ### 3.2 三角色持久化调度与精确会话恢复（`invoke_research_codex.py`）
@@ -137,7 +177,7 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
   --prompt-file "<按 references/auditor_rubric.md 编写的独立审稿委托书.md>"
 ```
 
-Windows PowerShell 用户亦可直接调用同目录等价脚本 `invoke_research_codex.ps1`（参数采用 `-Role` / `-Tag` / `-LabRoot` / `-CrystalFiles` / `-SealedManifest` / `-PromptFile`）。
+Windows PowerShell 用户亦可直接调用同目录等价脚本 `invoke_research_codex.ps1`（参数采用 `-Role` / `-Stance` / `-Tag` / `-LabRoot` / `-CrystalFiles` / `-SealedManifest` / `-PromptFile` / `-MaxMinutes` / `-IdleTimeout`）。
 
 ---
 

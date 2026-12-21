@@ -40,7 +40,7 @@ flowchart LR
 
 ## 两次完整的试跑记录
 
-### 1. 理论轨：循环图 `C_n(1, d)` 精确独立数
+### 1. 理论轨：循环图 `C_n(1, d)` 精确独立数（见 [`examples/formal-circulant/`](./examples/formal-circulant/)）
 
 以 `α(C_n(1, d))`（`n ≥ 4`，`2 ≤ d ≤ floor(n/2)`）为题跑完了一轮完整流程：
 
@@ -169,7 +169,9 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
 
 ## 实现说明
 
-- 调度与校验脚本仅依赖 Python 标准库，支持 Windows / macOS / Linux。Windows 下遇到 `codex.cmd` 时会直接调用 `node.exe` 和 `codex.js`，避免 `cmd.exe` 引号解析问题。
+- 调度与校验脚本仅依赖 Python 标准库，支持 Windows / macOS / Linux。Windows 下遇到 `codex.cmd` 时会直接调用 `node.exe` 和 `codex.js`，避免 `cmd.exe` 引号解析问题；`invoke_research_codex.ps1` 已同步 `-Stance`、`-MaxMinutes`、`-IdleTimeout` 与 `split-seal.v1` 自动分派。
+- `seal_split.py` 支持单次 `train/val/test` 切分与 `--fold-col` 多折交叉验证（GroupKFold / LOSO 与 `--ordered-folds` 时间滚动折）防泄漏校验；`eval_controls.py` 提供双侧置换检验、双侧 Label-Shuffle 核验与预测塌缩检测。
+- `v1.2` 引入辩证对抗闭环：`dialectic_spark.py` 支持双净室正反对撞，`audit_verdict.py` 校验 `audit_verdict_<TAG>.json` 一致性并生成按严重度排序的销账提示词，`evolve_oracle.py` 在保留历史考卷只读的前提下追加反例生成新版考卷并记录 `lineage`。
 - 启动时探测 `codex exec --help` 自动选择审批参数（`--approve-for-me` 或旧版回退），未显式传入 `--model` 或 `--reasoning-effort` 时沿用 `~/.codex/config.toml`。
 - 参考文档使用抽象子代理档位（`inherit` / `pro` 与 `flash`），不绑定具体模型版本名。
 - 默认在沙箱内运行（`--bypass-sandbox` 仅按需手动开启），每次运行记录 JSONL 日志和精确 `thread_id`。研究 AI/Agent 自身问题时可传入 `--allow-ai-identity` 关闭默认的身份屏蔽检查。
@@ -180,7 +182,9 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
 pulse-forge/
 ├── plugin.json
 ├── ROADMAP.md
-├── examples/empirical-biosignal/
+├── examples/
+│   ├── formal-circulant/
+│   └── empirical-biosignal/
 ├── skills/pulse-forge/
 │   ├── SKILL.md
 │   ├── references/
@@ -188,6 +192,10 @@ pulse-forge/
 │       ├── init_lab.py
 │       ├── seal_oracle.py
 │       ├── seal_split.py
+│       ├── eval_controls.py
+│       ├── audit_verdict.py
+│       ├── evolve_oracle.py
+│       ├── dialectic_spark.py
 │       ├── pulse_status.py
 │       ├── invoke_research_codex.py
 │       └── invoke_research_codex.ps1

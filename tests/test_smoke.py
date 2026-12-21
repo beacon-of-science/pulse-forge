@@ -17,9 +17,14 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "pulse-forge" / "scripts"
 SEAL_SCRIPT = SCRIPTS_DIR / "seal_oracle.py"
 SEAL_SPLIT_SCRIPT = SCRIPTS_DIR / "seal_split.py"
+EVAL_CONTROLS_SCRIPT = SCRIPTS_DIR / "eval_controls.py"
+AUDIT_VERDICT_SCRIPT = SCRIPTS_DIR / "audit_verdict.py"
+EVOLVE_ORACLE_SCRIPT = SCRIPTS_DIR / "evolve_oracle.py"
+DIALECTIC_SPARK_SCRIPT = SCRIPTS_DIR / "dialectic_spark.py"
 PULSE_STATUS_SCRIPT = SCRIPTS_DIR / "pulse_status.py"
 INIT_LAB_SCRIPT = SCRIPTS_DIR / "init_lab.py"
 INVOKE_SCRIPT = SCRIPTS_DIR / "invoke_research_codex.py"
+INVOKE_PS1 = SCRIPTS_DIR / "invoke_research_codex.ps1"
 
 
 def _make_stub_codex(directory: pathlib.Path, mode: str) -> pathlib.Path:
@@ -49,17 +54,49 @@ def _make_stub_codex(directory: pathlib.Path, mode: str) -> pathlib.Path:
     return stub
 
 
+def _is_reparse(path: pathlib.Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if getattr(st, "st_file_attributes", 0) & reparse_attr:
+        return True
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    return False
+
+
 def _clear_readonly(root: pathlib.Path) -> None:
     if not root.exists():
         return
-    for p in root.rglob("*"):
+    stack = [root]
+    while stack:
+        cur = stack.pop()
         try:
-            if p.is_symlink():
-                continue
-            if p.is_file():
-                os.chmod(p, stat.S_IREAD | stat.S_IWRITE | (stat.S_IEXEC if os.name != "nt" else 0))
+            entries = list(os.scandir(cur))
         except OSError:
-            pass
+            continue
+        for entry in entries:
+            ep = pathlib.Path(entry.path)
+            if _is_reparse(ep):
+                try:
+                    if os.name == "nt" and ep.is_dir():
+                        os.rmdir(ep)
+                    else:
+                        ep.unlink()
+                except OSError:
+                    pass
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                stack.append(ep)
+            elif entry.is_file(follow_symlinks=False):
+                try:
+                    os.chmod(ep, stat.S_IREAD | stat.S_IWRITE | (stat.S_IEXEC if os.name != "nt" else 0))
+                except OSError:
+                    pass
 
 
 class PulseForgeSmokeTests(unittest.TestCase):
@@ -114,25 +151,39 @@ class PulseForgeSmokeTests(unittest.TestCase):
         self.assertEqual(bad_payload["status"], "FAIL")
         self.assertEqual(bad_payload["mismatched"][0]["path"], "cases.json")
 
-    def test_seal_skips_symlink_loop_when_supported(self) -> None:
+    def test_seal_skips_symlink_or_junction_loop(self) -> None:
         oracle_dir = self.tmp / "oracle_link"
         oracle_dir.mkdir()
         (oracle_dir / "a.txt").write_text("ok\n", encoding="utf-8")
         loop_link = oracle_dir / "self_loop"
-        try:
+        if os.name == "nt":
+            mk = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(loop_link), str(oracle_dir)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(mk.returncode, 0, mk.stderr or mk.stdout)
+        else:
             loop_link.symlink_to(oracle_dir, target_is_directory=True)
-        except (OSError, NotImplementedError) as exc:
-            self.skipTest(f"OS does not allow unprivileged symlink creation: {exc}")
 
         manifest = self.tmp / "link_manifest.json"
-        res_seal = self._run_py(SEAL_SCRIPT, "seal", str(oracle_dir), "--out", str(manifest))
-        self.assertEqual(res_seal.returncode, 0, res_seal.stderr)
-        payload = json.loads(res_seal.stdout)
-        self.assertEqual(payload["file_count"], 1)
-        self.assertEqual(payload["junction_count"], 1)
+        try:
+            res_seal = self._run_py(SEAL_SCRIPT, "seal", str(oracle_dir), "--out", str(manifest))
+            self.assertEqual(res_seal.returncode, 0, res_seal.stderr)
+            payload = json.loads(res_seal.stdout)
+            self.assertEqual(payload["file_count"], 1)
+            self.assertEqual(payload["junction_count"], 1)
 
-        res_ver = self._run_py(SEAL_SCRIPT, "verify", str(oracle_dir), "--manifest", str(manifest))
-        self.assertEqual(res_ver.returncode, 0, res_ver.stderr)
+            res_ver = self._run_py(SEAL_SCRIPT, "verify", str(oracle_dir), "--manifest", str(manifest))
+            self.assertEqual(res_ver.returncode, 0, res_ver.stderr)
+        finally:
+            if _is_reparse(loop_link):
+                if os.name == "nt":
+                    os.rmdir(loop_link)
+                else:
+                    loop_link.unlink()
 
     def test_invoke_flag_autodetect_and_roles(self) -> None:
         lab = self.tmp / "lab"
@@ -443,6 +494,344 @@ class PulseForgeSmokeTests(unittest.TestCase):
         meta = json.loads((lab / "logs" / "session_T_SLOW.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["state"], "IDLE_TIMEOUT")
         self.assertEqual(meta["exit_code"], 124)
+
+    def test_seal_split_multifold_modes(self) -> None:
+        # 1. Valid fold_assignment (GroupKFold/LOSO)
+        fa_ok = self.tmp / "fa_ok.csv"
+        fa_ok.write_text(
+            "sample_id,subject_id,timestamp,label,fold\n"
+            "r1,S1,10,0,0\n"
+            "r2,S1,11,1,0\n"
+            "r3,S2,20,0,1\n"
+            "r4,S2,21,1,1\n"
+            "r5,S3,30,0,2\n"
+            "r6,S3,31,1,2\n",
+            encoding="utf-8",
+        )
+        m_fa = self.tmp / "fa_ok.json"
+        res = self._run_py(
+            SEAL_SPLIT_SCRIPT, "seal", str(fa_ok),
+            "--out", str(m_fa),
+            "--fold-col", "fold",
+            "--id-col", "sample_id",
+            "--group-col", "subject_id",
+            "--time-col", "timestamp",
+            "--label-col", "label",
+            "--ordered-folds",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload["cv_mode"], "fold_assignment")
+        self.assertEqual(payload["fold_count"], 3)
+        self.assertEqual(self._run_py(SEAL_SPLIT_SCRIPT, "verify", "--manifest", str(m_fa)).returncode, 0)
+
+        # 2. Cross-fold group leakage -> blocked
+        fa_grp = self.tmp / "fa_grp_leak.csv"
+        fa_grp.write_text(
+            "sample_id,subject_id,fold\n"
+            "r1,S1,0\n"
+            "r2,S1,1\n",
+            encoding="utf-8",
+        )
+        res_grp = self._run_py(
+            SEAL_SPLIT_SCRIPT, "seal", str(fa_grp),
+            "--out", str(self.tmp / "m_fa_grp.json"),
+            "--fold-col", "fold",
+            "--id-col", "sample_id",
+            "--group-col", "subject_id",
+        )
+        self.assertEqual(res_grp.returncode, 1)
+        self.assertIn("GROUP_LEAKAGE", res_grp.stderr)
+
+        # 3. Ordered fold time leakage -> blocked
+        fa_time = self.tmp / "fa_time_leak.csv"
+        fa_time.write_text(
+            "sample_id,timestamp,fold\n"
+            "r1,50,0\n"
+            "r2,40,1\n",
+            encoding="utf-8",
+        )
+        res_time = self._run_py(
+            SEAL_SPLIT_SCRIPT, "seal", str(fa_time),
+            "--out", str(self.tmp / "m_fa_time.json"),
+            "--fold-col", "fold",
+            "--time-col", "timestamp",
+            "--ordered-folds",
+        )
+        self.assertEqual(res_time.returncode, 1)
+        self.assertIn("TIME_LEAKAGE", res_time.stderr)
+
+        # 4. Explicit folds valid & leakage blocked
+        ef_ok = self.tmp / "ef_ok.csv"
+        ef_ok.write_text(
+            "fold,sample_id,subject_id,split\n"
+            "0,a1,S1,train\n"
+            "0,a2,S2,test\n"
+            "1,b1,S2,train\n"
+            "1,b2,S1,test\n",
+            encoding="utf-8",
+        )
+        m_ef = self.tmp / "ef_ok.json"
+        res_ef = self._run_py(
+            SEAL_SPLIT_SCRIPT, "seal", str(ef_ok),
+            "--out", str(m_ef),
+            "--fold-col", "fold",
+            "--id-col", "sample_id",
+            "--group-col", "subject_id",
+        )
+        self.assertEqual(res_ef.returncode, 0, res_ef.stderr)
+        self.assertEqual(json.loads(res_ef.stdout)["cv_mode"], "explicit_folds")
+        self.assertEqual(self._run_py(SEAL_SPLIT_SCRIPT, "verify", "--manifest", str(m_ef)).returncode, 0)
+
+        ef_bad = self.tmp / "ef_bad.csv"
+        ef_bad.write_text(
+            "fold,sample_id,subject_id,split\n"
+            "0,a1,S1,train\n"
+            "0,a2,S1,test\n"
+            "1,b1,S2,train\n"
+            "1,b2,S3,test\n",
+            encoding="utf-8",
+        )
+        res_ef_bad = self._run_py(
+            SEAL_SPLIT_SCRIPT, "seal", str(ef_bad),
+            "--out", str(self.tmp / "ef_bad.json"),
+            "--fold-col", "fold",
+            "--id-col", "sample_id",
+            "--group-col", "subject_id",
+        )
+        self.assertEqual(res_ef_bad.returncode, 1)
+        self.assertIn("[fold=0]", res_ef_bad.stderr)
+        self.assertIn("GROUP_LEAKAGE", res_ef_bad.stderr)
+
+    def test_eval_controls_subcommands(self) -> None:
+        # 1. Permutation test: strong positive signal -> PASS
+        pos_csv = self.tmp / "preds_pos.csv"
+        rows = ["subject_id,y_true,y_score"]
+        for i in range(10):
+            rows.append(f"S{i},0,{0.05 + 0.02 * i:.3f}")
+            rows.append(f"S{i},1,{0.75 + 0.02 * i:.3f}")
+        pos_csv.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        res_pos = self._run_py(
+            EVAL_CONTROLS_SCRIPT, "permutation", str(pos_csv),
+            "--group-col", "subject_id", "--perm-mode", "group", "--n-perms", "100", "--seed", "7",
+        )
+        self.assertEqual(res_pos.returncode, 0, res_pos.stderr)
+        p_pos = json.loads(res_pos.stdout)
+        self.assertEqual(p_pos["status"], "PASS")
+        self.assertAlmostEqual(p_pos["obs_auroc"], 1.0, places=6)
+
+        # 2. Permutation test: inverse shortcut -> INVERSE_SHORTCUT_DETECTED
+        inv_csv = self.tmp / "preds_inv.csv"
+        rows_inv = ["y_true,y_score"]
+        for i in range(10):
+            rows_inv.append(f"0,{0.8 + 0.01 * i:.3f}")
+            rows_inv.append(f"1,{0.1 + 0.01 * i:.3f}")
+        inv_csv.write_text("\n".join(rows_inv) + "\n", encoding="utf-8")
+        res_inv = self._run_py(EVAL_CONTROLS_SCRIPT, "permutation", str(inv_csv), "--n-perms", "100", "--seed", "7")
+        self.assertEqual(res_inv.returncode, 0, res_inv.stderr)
+        self.assertEqual(json.loads(res_inv.stdout)["status"], "INVERSE_SHORTCUT_DETECTED")
+
+        # 3. null-check: PASS, two-sided FAIL, LOW_PERM_COUNT warning
+        res_null_ok = self._run_py(EVAL_CONTROLS_SCRIPT, "null-check", "--scores", "0.48", "0.52", "0.49", "0.51", "0.50")
+        self.assertEqual(res_null_ok.returncode, 0, res_null_ok.stderr)
+        self.assertEqual(json.loads(res_null_ok.stdout)["warnings"], [])
+
+        res_null_low = self._run_py(EVAL_CONTROLS_SCRIPT, "null-check", "--scores", "0.48", "0.52", "0.50")
+        self.assertEqual(res_null_low.returncode, 0, res_null_low.stderr)
+        self.assertIn("LOW_PERM_COUNT", json.loads(res_null_low.stdout)["warnings"])
+
+        res_null_fail = self._run_py(EVAL_CONTROLS_SCRIPT, "null-check", "--scores", "0.24", "0.26", "0.28")
+        self.assertEqual(res_null_fail.returncode, 1)
+        fail_payload = json.loads(res_null_fail.stderr)
+        self.assertTrue(fail_payload["inverse_shortcut_flag"])
+        self.assertIn("LOW_PERM_COUNT", fail_payload["warnings"])
+
+        # 4. collapse-check: constant -> PREDICTION_COLLAPSE, varied -> PASS
+        res_col_bad = self._run_py(EVAL_CONTROLS_SCRIPT, "collapse-check", "--scores", "0.5117", "0.5117", "0.5117")
+        self.assertEqual(res_col_bad.returncode, 1)
+        self.assertEqual(json.loads(res_col_bad.stderr)["status"], "PREDICTION_COLLAPSE")
+
+        res_col_ok = self._run_py(EVAL_CONTROLS_SCRIPT, "collapse-check", "--scores", "0.12", "0.51", "0.89")
+        self.assertEqual(res_col_ok.returncode, 0, res_col_ok.stderr)
+        self.assertEqual(json.loads(res_col_ok.stdout)["status"], "PASS")
+
+    def test_audit_verdict_and_fix_prompt_shield(self) -> None:
+        v_path = self.tmp / "audit_verdict_R1.json"
+        res_tmpl = self._run_py(
+            AUDIT_VERDICT_SCRIPT, "template",
+            "--track", "empirical", "--tag", "AUDIT_R1", "--round", "1", "--out", str(v_path),
+        )
+        self.assertEqual(res_tmpl.returncode, 0, res_tmpl.stderr)
+        res_val = self._run_py(AUDIT_VERDICT_SCRIPT, "validate", str(v_path))
+        self.assertEqual(res_val.returncode, 0, res_val.stderr)
+
+        # Inconsistent GREEN with OPEN P1 must fail
+        data = json.loads(v_path.read_text(encoding="utf-8"))
+        data["light"] = "GREEN"
+        v_bad = self.tmp / "audit_verdict_BAD.json"
+        v_bad.write_text(json.dumps(data), encoding="utf-8")
+        res_bad = self._run_py(AUDIT_VERDICT_SCRIPT, "validate", str(v_bad))
+        self.assertEqual(res_bad.returncode, 1)
+        self.assertIn("INCONSISTENT_GREEN_WITH_OPEN_BLOCKER", res_bad.stderr)
+
+        # build-fix-prompt must pass invoke_research_codex.py IDENTITY_SHIELD
+        fix_md = self.tmp / "fix_prompt_r1.md"
+        res_fix = self._run_py(
+            AUDIT_VERDICT_SCRIPT, "build-fix-prompt",
+            "--verdict", str(v_path),
+            "--out", str(fix_md),
+        )
+        self.assertEqual(res_fix.returncode, 0, res_fix.stderr)
+        stub = _make_stub_codex(self.tmp, "modern")
+        lab = self.tmp / "fix_lab"
+        lab.mkdir()
+        res_dry = self._run_py(
+            INVOKE_SCRIPT,
+            "--role", "solver",
+            "--tag", "T_FIX_DRY",
+            "--lab-root", str(lab),
+            "--prompt-file", str(fix_md),
+            "--codex-bin", str(stub),
+            "--dry-run",
+        )
+        self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
+
+    def test_evolve_oracle_and_tamper_rejection(self) -> None:
+        v1_dir = self.tmp / "oracle_v1"
+        v1_dir.mkdir()
+        base_file = v1_dir / "base.json"
+        base_file.write_text('{"v": 1}\n', encoding="utf-8")
+        m1 = self.tmp / "manifests" / "oracle_v1.json"
+        self.assertEqual(self._run_py(SEAL_SCRIPT, "seal", str(v1_dir), "--out", str(m1), "--set-readonly").returncode, 0)
+
+        new_case = self.tmp / "counterexample_01.py"
+        new_case.write_text("assert 1 + 1 == 2\n", encoding="utf-8")
+        v2_dir = self.tmp / "oracle_v2"
+        m2 = self.tmp / "manifests" / "oracle_v2.json"
+        res_ev = self._run_py(
+            EVOLVE_ORACLE_SCRIPT,
+            "--base-manifest", str(m1),
+            "--add", str(new_case),
+            "--out-dir", str(v2_dir),
+            "--manifest-out", str(m2),
+            "--note", "AUDIT_R1",
+            "--set-readonly",
+        )
+        self.assertEqual(res_ev.returncode, 0, res_ev.stderr)
+        ev = json.loads(res_ev.stdout)
+        self.assertEqual(ev["status"], "EVOLVED")
+        self.assertEqual(ev["file_count"], 2)
+        self.assertEqual(self._run_py(SEAL_SCRIPT, "verify", "--manifest", str(m1)).returncode, 0)
+        self.assertEqual(self._run_py(SEAL_SCRIPT, "verify", "--manifest", str(m2)).returncode, 0)
+        m2_data = json.loads(m2.read_text(encoding="utf-8"))
+        self.assertEqual(m2_data["lineage"]["parent_manifest"], str(m1.resolve()))
+
+        # Tamper v1 -> evolve must fail with exit 3
+        os.chmod(base_file, stat.S_IREAD | stat.S_IWRITE)
+        base_file.write_text('{"v": 999}\n', encoding="utf-8")
+        res_ev_bad = self._run_py(
+            EVOLVE_ORACLE_SCRIPT,
+            "--base-manifest", str(m1),
+            "--add", str(new_case),
+            "--out-dir", str(self.tmp / "oracle_v3"),
+            "--manifest-out", str(self.tmp / "manifests" / "oracle_v3.json"),
+        )
+        self.assertEqual(res_ev_bad.returncode, 3)
+        self.assertIn("BASE_ORACLE_TAMPERED", res_ev_bad.stderr)
+
+    def test_dialectic_spark_parallel_and_status_dashboard(self) -> None:
+        lab = self.tmp / "dialectic_lab"
+        lab.mkdir()
+        (lab / "manifests").mkdir()
+        crystal = self.tmp / "CRYSTAL.md"
+        crystal.write_text("# Problem\n", encoding="utf-8")
+        stub = _make_stub_codex(self.tmp, "modern")
+
+        for track, expected_stances in (
+            ("formal", {"prover", "refuter"}),
+            ("empirical", {"proposer", "confounder-hunter"}),
+        ):
+            tag = f"DIA_{track.upper()}"
+            res = self._run_py(
+                DIALECTIC_SPARK_SCRIPT,
+                "--track", track,
+                "--tag", tag,
+                "--lab-root", str(lab),
+                "--crystal-files", str(crystal),
+                "--codex-bin", str(stub),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            summary_path = lab / "_sparks" / f"dialectic_{tag}_summary.json"
+            self.assertTrue(summary_path.is_file())
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertTrue(summary["all_succeeded"])
+            stances = {s["stance"] for s in summary["sides"]}
+            self.assertEqual(stances, expected_stances)
+            dirs = {s["work_dir"] for s in summary["sides"]}
+            self.assertEqual(len(dirs), 2)
+
+        # Add a valid evolved manifest and a valid verdict, then check pulse_status.py
+        o1 = lab / "oracle_v1"
+        o1.mkdir()
+        (o1 / "t.txt").write_text("1\n", encoding="utf-8")
+        m1 = lab / "manifests" / "oracle_v1.json"
+        self.assertEqual(self._run_py(SEAL_SCRIPT, "seal", str(o1), "--out", str(m1)).returncode, 0)
+        extra = self.tmp / "extra.txt"
+        extra.write_text("2\n", encoding="utf-8")
+        m2 = lab / "manifests" / "oracle_v2.json"
+        self.assertEqual(
+            self._run_py(
+                EVOLVE_ORACLE_SCRIPT,
+                "--base-manifest", str(m1), "--add", str(extra),
+                "--out-dir", str(lab / "oracle_v2"), "--manifest-out", str(m2),
+            ).returncode,
+            0,
+        )
+
+        audit_dir = lab / "_independent_auditor" / "audit_R1"
+        audit_dir.mkdir(parents=True)
+        verdict = audit_dir / "audit_verdict_R1.json"
+        self.assertEqual(
+            self._run_py(
+                AUDIT_VERDICT_SCRIPT, "template",
+                "--track", "empirical", "--tag", "R1", "--round", "1", "--out", str(verdict),
+            ).returncode,
+            0,
+        )
+        res_st = self._run_py(PULSE_STATUS_SCRIPT, str(lab), "--json")
+        self.assertEqual(res_st.returncode, 0, res_st.stderr)
+        st = json.loads(res_st.stdout)
+        self.assertEqual(st["session_count"], 4)
+        self.assertEqual(st["manifest_count"], 2)
+        self.assertEqual(st["verdict_count"], 1)
+        self.assertEqual(st["seal_status"], "PASS")
+        self.assertEqual(st["verdict_status"], "PASS")
+        self.assertTrue(any(m["has_lineage"] for m in st["manifests"]))
+        self.assertTrue(all(s["stance"] is not None for s in st["sessions"]))
+
+        # Corrupt verdict -> pulse_status exits 1
+        bad_v = json.loads(verdict.read_text(encoding="utf-8"))
+        bad_v["light"] = "GREEN"
+        verdict.write_text(json.dumps(bad_v), encoding="utf-8")
+        res_st_bad = self._run_py(PULSE_STATUS_SCRIPT, str(lab), "--json")
+        self.assertEqual(res_st_bad.returncode, 1)
+        self.assertEqual(json.loads(res_st_bad.stdout)["verdict_status"], "FAIL")
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell AST check runs on Windows")
+    def test_powershell_orchestrator_ast_syntax(self) -> None:
+        ps_cmd = (
+            "$tokens = $null; $errors = $null; "
+            f"[void][System.Management.Automation.Language.Parser]::ParseFile('{INVOKE_PS1}', [ref]$tokens, [ref]$errors); "
+            "if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }; exit 1 }"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
 
 
 if __name__ == "__main__":
