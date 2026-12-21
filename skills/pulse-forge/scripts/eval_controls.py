@@ -130,6 +130,7 @@ def mean_std(vals: list[float]) -> tuple[float, float]:
 def _permute_labels(
     y_true: list[int],
     groups: list[str] | None,
+    blocks: list[str] | None,
     perm_mode: str,
     rng: random.Random,
 ) -> list[int]:
@@ -142,6 +143,24 @@ def _permute_labels(
     by_group: dict[str, list[int]] = collections.defaultdict(list)
     for idx, g in enumerate(groups):
         by_group[g].append(idx)
+
+    if blocks is not None:
+        perm = list(y_true)
+        for idxs in by_group.values():
+            by_block: dict[str, list[int]] = collections.defaultdict(list)
+            for idx in idxs:
+                by_block[blocks[idx]].append(idx)
+            b_keys = sorted(by_block.keys())
+            if len(b_keys) < 2:
+                continue
+            b_labels = [y_true[by_block[bk][0]] for bk in b_keys]
+            if len(set(b_labels)) < 2:
+                continue
+            rng.shuffle(b_labels)
+            for bk, new_lbl in zip(b_keys, b_labels):
+                for idx in by_block[bk]:
+                    perm[idx] = new_lbl
+        return perm
 
     constant_groups = all(len({y_true[i] for i in idxs}) == 1 for idxs in by_group.values())
     perm = list(y_true)
@@ -183,6 +202,8 @@ def cmd_permutation(args: argparse.Namespace) -> int:
     required = [args.y_col, args.score_col]
     if args.group_col:
         required.append(args.group_col)
+    if args.block_col:
+        required.append(args.block_col)
     missing = [c for c in required if c not in cols]
     if missing:
         print(json.dumps({"status": "FAIL", "error": f"Missing required column(s): {missing}"}), file=sys.stderr)
@@ -204,6 +225,23 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         groups = [str(r.get(args.group_col, "")).strip() for r in rows]
         if any(not g for g in groups):
             print(json.dumps({"status": "FAIL", "error": f"Empty value in group column '{args.group_col}'."}), file=sys.stderr)
+            return 1
+
+    blocks: list[str] | None = None
+    if args.block_col:
+        if args.perm_mode != "group" or groups is None:
+            print(json.dumps({"status": "FAIL", "error": "--block-col requires --perm-mode group and --group-col."}), file=sys.stderr)
+            return 1
+        blocks = [str(r.get(args.block_col, "")).strip() for r in rows]
+        if any(not b for b in blocks):
+            print(json.dumps({"status": "FAIL", "error": f"Empty value in block column '{args.block_col}'."}), file=sys.stderr)
+            return 1
+        gb_labels: dict[tuple[str, str], set[int]] = collections.defaultdict(set)
+        for g, b, y in zip(groups, blocks, y_true):
+            gb_labels[(g, b)].add(y)
+        mixed = [f"{g}:{b}" for (g, b), ls in sorted(gb_labels.items()) if len(ls) > 1]
+        if mixed:
+            print(json.dumps({"status": "FAIL", "error": f"Mixed labels within (group, block) unit(s): {mixed[:10]}"}), file=sys.stderr)
             return 1
 
     try:
@@ -235,7 +273,7 @@ def cmd_permutation(args: argparse.Namespace) -> int:
     obs_dev = abs(obs_auroc - 0.5)
     extreme_count = 0
     for _ in range(args.n_perms):
-        yp = _permute_labels(y_true, groups, args.perm_mode, rng)
+        yp = _permute_labels(y_true, groups, blocks, args.perm_mode, rng)
         pa = compute_auroc(yp, scores)
         null_aurocs.append(pa)
         if abs(pa - 0.5) >= obs_dev - 1e-12:
@@ -252,6 +290,7 @@ def cmd_permutation(args: argparse.Namespace) -> int:
     else:
         status = "NOT_SIGNIFICANT"
 
+    perm_granularity = "row" if args.perm_mode == "row" else ("group_block" if blocks is not None else "group_row")
     out: dict[str, Any] = {
         "command": "permutation",
         "status": status,
@@ -259,6 +298,8 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         "n_pos": sum(y_true),
         "n_neg": len(y_true) - sum(y_true),
         "perm_mode": args.perm_mode,
+        "perm_granularity": perm_granularity,
+        "block_col": args.block_col or None,
         "n_perms": args.n_perms,
         "seed": args.seed,
         "alpha": args.alpha,
@@ -324,6 +365,14 @@ def cmd_null_check(args: argparse.Namespace) -> int:
         errors.append(
             f"MEAN_DEVIATION_EXCEEDED: |mean({m:.4f}) - 0.5| = {mean_dev:.4f} > {args.max_abs_dev:.4f}"
         )
+    if args.max_single_dev > 0 and max_abs_dev_obs > args.max_single_dev:
+        errors.append(
+            f"EXTREME_SINGLE_RUN_DEVIATION: max|score - 0.5| = {max_abs_dev_obs:.4f} > {args.max_single_dev:.4f}"
+        )
+    if args.max_std > 0 and sd > args.max_std:
+        errors.append(
+            f"EXCESSIVE_NULL_STD: std={sd:.4f} > max_std={args.max_std:.4f}"
+        )
     if inverse_shortcut_flag:
         errors.append(f"INVERSE_SHORTCUT_FLAG: mean AUROC {m:.4f} < {0.5 - args.max_abs_dev:.4f}")
     if positive_shortcut_flag:
@@ -336,6 +385,8 @@ def cmd_null_check(args: argparse.Namespace) -> int:
         "n_runs": len(scores),
         "min_runs": args.min_runs,
         "max_abs_dev": args.max_abs_dev,
+        "max_single_dev": args.max_single_dev,
+        "max_std": args.max_std,
         "mean_auroc": round(m, 6),
         "std_auroc": round(sd, 6),
         "mean_abs_dev_observed": round(mean_dev, 6),
@@ -419,6 +470,7 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--y-col", default="y_true")
     pp.add_argument("--score-col", default="y_score")
     pp.add_argument("--group-col", default="")
+    pp.add_argument("--block-col", default="", help="Optional block/trial column for within-group block-label swapping (requires --perm-mode group).")
     pp.add_argument("--threshold", type=float, default=0.5)
     pp.add_argument("--n-perms", type=int, default=200)
     pp.add_argument("--seed", type=int, default=42)
@@ -429,6 +481,8 @@ def build_parser() -> argparse.ArgumentParser:
     pn.add_argument("--scores", type=float, nargs="+", default=[])
     pn.add_argument("--json-file", default="")
     pn.add_argument("--max-abs-dev", type=float, default=0.15)
+    pn.add_argument("--max-single-dev", type=float, default=0.25, help="Reject any single run deviating more than this from 0.5 (0 disables).")
+    pn.add_argument("--max-std", type=float, default=0.15, help="Reject null runs whose population std exceeds this threshold (0 disables).")
     pn.add_argument("--min-runs", type=int, default=5)
 
     pc = sub.add_parser("collapse-check", help="Detect constant or near-constant prediction collapse.")

@@ -32,6 +32,11 @@
 - [x] **结构化审计裁决（`scripts/audit_verdict.py`）**：要求 `auditor` 同步输出 `audit_verdict_<TAG>.json`（灯色、`L1–L5` 等级、阻断项与可复现反例命令），内置一致性校验与销账提示词生成。
 - [x] **反例与失败样例滚雪球回流（`scripts/evolve_oracle.py`）**：将已确认的真反例或泄漏检查追加封印进下一版只读考卷（`oracle_v2`），记录 `lineage` 并联动 `pulse_status.py` 汇总展示。
 
+## v1.2.1 — 负控置换粒度与离群门禁加固（已完成）
+
+- [x] **`eval_controls.py permutation --block-col`**：支持被试内整段（trial-block）标签互换置换，保留段内相关性并返回 `perm_granularity: "group_block"`。
+- [x] **`eval_controls.py null-check --max-single-dev / --max-std`**：拦截 `[0.0, 1.0, 0.0, 1.0, 0.5]` 等均值居中但极端震荡的假阴性负控。
+
 ## v2.0 — 异构跨模型互审与生态扩展
 
 - [ ] **极薄后端适配器层**：保持零第三方依赖，支持 Codex CLI、Claude Code CLI、Gemini CLI 异构互审。

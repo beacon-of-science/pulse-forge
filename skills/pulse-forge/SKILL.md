@@ -95,9 +95,9 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_split.py" \
   --label-col label \
   --set-readonly
 
-# 3. 零依赖实证负控工具（双侧置换检验、双侧 Label-Shuffle 核验、预测塌缩检测）
-python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" permutation "<preds.csv>" --y-col y_true --score-col y_score --group-col subject_id --n-perms 200
-python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" null-check --scores 0.47 0.52 0.49 0.54 0.48
+# 3. 零依赖实证负控工具（双侧置换/整段互换、双侧+离群+方差 Label-Shuffle 核验、预测塌缩检测）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" permutation "<preds.csv>" --y-col y_true --score-col y_score --group-col subject_id --block-col trial --perm-mode group --n-perms 200
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" null-check --scores 0.47 0.52 0.49 0.54 0.48 --max-single-dev 0.25 --max-std 0.15
 python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" collapse-check --input-file "<preds.csv>" --score-col y_score
 
 # 4. 独立核验封存目录或切分清单（0=无篡改/无泄漏，1=异常）
