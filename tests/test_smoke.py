@@ -655,6 +655,54 @@ class PulseForgeSmokeTests(unittest.TestCase):
         self.assertEqual(res_col_ok.returncode, 0, res_col_ok.stderr)
         self.assertEqual(json.loads(res_col_ok.stdout)["status"], "PASS")
 
+        # 5. v1.2.1: oscillating null-check scores centered at 0.5 must FAIL
+        res_osc = self._run_py(EVAL_CONTROLS_SCRIPT, "null-check", "--scores", "0.0", "1.0", "0.0", "1.0", "0.5")
+        self.assertEqual(res_osc.returncode, 1)
+        osc_errs = " ".join(json.loads(res_osc.stderr)["errors"])
+        self.assertIn("EXTREME_SINGLE_RUN_DEVIATION", osc_errs)
+        self.assertIn("EXCESSIVE_NULL_STD", osc_errs)
+
+        # 6. v1.2.1: within-group block-label permutation preserves block correlation (wider null_std)
+        blk_csv = self.tmp / "preds_block.csv"
+        blk_rows = ["subject_id,trial,y_true,y_score"]
+        for s in range(12):
+            for w in range(10):
+                blk_rows.append(f"S{s},neg,0,{0.15 + 0.01 * (s % 4) + 0.002 * w:.4f}")
+                blk_rows.append(f"S{s},pos,1,{0.70 + 0.01 * (s % 4) + 0.002 * w:.4f}")
+        blk_csv.write_text("\n".join(blk_rows) + "\n", encoding="utf-8")
+
+        res_gr = self._run_py(
+            EVAL_CONTROLS_SCRIPT, "permutation", str(blk_csv),
+            "--group-col", "subject_id", "--perm-mode", "group", "--n-perms", "200", "--seed", "7",
+        )
+        res_gb = self._run_py(
+            EVAL_CONTROLS_SCRIPT, "permutation", str(blk_csv),
+            "--group-col", "subject_id", "--block-col", "trial", "--perm-mode", "group", "--n-perms", "200", "--seed", "7",
+        )
+        self.assertEqual(res_gr.returncode, 0, res_gr.stderr)
+        self.assertEqual(res_gb.returncode, 0, res_gb.stderr)
+        gr = json.loads(res_gr.stdout)
+        gb = json.loads(res_gb.stdout)
+        self.assertEqual(gr["perm_granularity"], "group_row")
+        self.assertEqual(gb["perm_granularity"], "group_block")
+        self.assertGreater(gb["null_std"], gr["null_std"])
+
+        # Mixed labels inside a (group, block) unit must be rejected
+        blk_bad = self.tmp / "preds_block_bad.csv"
+        blk_bad.write_text(
+            "subject_id,trial,y_true,y_score\n"
+            "S0,t1,0,0.2\n"
+            "S0,t1,1,0.8\n"
+            "S0,t2,0,0.3\n",
+            encoding="utf-8",
+        )
+        res_gb_bad = self._run_py(
+            EVAL_CONTROLS_SCRIPT, "permutation", str(blk_bad),
+            "--group-col", "subject_id", "--block-col", "trial", "--perm-mode", "group",
+        )
+        self.assertEqual(res_gb_bad.returncode, 1)
+        self.assertIn("Mixed labels", res_gb_bad.stderr)
+
     def test_audit_verdict_and_fix_prompt_shield(self) -> None:
         v_path = self.tmp / "audit_verdict_R1.json"
         res_tmpl = self._run_py(
