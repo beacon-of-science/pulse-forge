@@ -7,7 +7,10 @@
 
 [简体中文](./README.md) | English
 
-A multi-stage research workflow for Antigravity and local OpenAI Codex CLI, aimed at math proofs, algorithm design, Lean 4 formalization, and low-level systems work.
+A dual-track research workflow for Antigravity and local OpenAI Codex CLI:
+
+- **Formal & Theoretical (`formal`)**: math proofs, algorithm design, Lean 4 formalization, and low-level systems invariants.
+- **Empirical & Experimental (`empirical`)**: biomedical engineering (EEG/ECG/imaging/clinical), chemistry and materials, bioinformatics, physics/time-series, and general ML experiments.
 
 ## Background
 
@@ -35,9 +38,11 @@ flowchart LR
 3. **Prior-art check**: Search published literature to rule out known results before investing heavy compute. Absence of search hits does not establish novelty.
 4. **`solver` and independent `auditor`**: Run `solver` against the sealed oracle, verifying SHA-256 both before and after execution. Then run a separate `auditor` session under `_independent_auditor/` to write independent checks and counterexample scripts until no blocking defects remain.
 
-## Sample run
+## Sample runs
 
-The workflow was run end-to-end on computing the exact independence number `α(C_n(1, d))` of circulant graphs (`n ≥ 4`, `2 ≤ d ≤ floor(n/2)`):
+### 1. Formal track: exact independence number of circulant graphs `C_n(1, d)`
+
+The workflow was run end-to-end on computing `α(C_n(1, d))` (`n ≥ 4`, `2 ≤ d ≤ floor(n/2)`):
 
 | Stage | Record |
 | --- | --- |
@@ -47,6 +52,19 @@ The workflow was run end-to-end on computing the exact independence number `α(C
 | 4. `solver` & `auditor` | `solver` narrowed the search to at most 2 lattice lines (8 candidates) and passed the sealed oracle `417/417` (`1.22 ms`). An independent `auditor` wrote its own checks across all 841 graphs with `n ≤ 60`, 12,033 dual orientations, and integers up to 4,096 bits, assigning L3 pass while noting a regression blind spot on trillion-scale inputs, an unsupported wording claim in the screening note, and a 1-line (4-candidate) reduction when only the scalar value is needed. |
 
 A final `seal_oracle.py verify` run confirmed the oracle remained unchanged.
+
+### 2. Empirical track: synthetic cross-subject biosignal classification (see [`examples/empirical-biosignal/`](./examples/empirical-biosignal/))
+
+A synthetic dataset of `18` subjects (`432` windows) combines strong per-subject baseline drift with a spurious `device_batch` confounder that inverts polarity in held-out test subjects, locked with `seal_split.py`:
+
+| Setting / Control | Test AUROC | Test Subject Macro-F1 |
+| --- | ---: | ---: |
+| Naive random split (leaky) | `0.7919` | — |
+| `device_batch` only (honest split) | `0.1806` | `0.1762` |
+| `A0` all 6 raw features, global Z | `0.3017` | `0.3053` |
+| `A4` 4 bands, within-subject unlabeled Z | `1.0000` | `1.0000` |
+
+An independent `auditor` verified zero SHA-256 drift across both manifests and `0.0` float difference across `100` test shuffles and single-subject inference, awarding **Yellow Light (L3)**: it flagged the weak 3-seed one-sided shuffle check (`mean AUROC = 0.2595`), added a mean-centering-only ablation (`Subject Macro-F1 = 0.9861`), and demonstrated single-window collapse (`0.5117` constant output) to bound the offline calibration assumption.
 
 ## Installation and usage
 
@@ -161,11 +179,16 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
 ```text
 pulse-forge/
 ├── plugin.json
+├── ROADMAP.md
+├── examples/empirical-biosignal/
 ├── skills/pulse-forge/
 │   ├── SKILL.md
 │   ├── references/
 │   └── scripts/
+│       ├── init_lab.py
 │       ├── seal_oracle.py
+│       ├── seal_split.py
+│       ├── pulse_status.py
 │       ├── invoke_research_codex.py
 │       └── invoke_research_codex.ps1
 ├── tests/test_smoke.py

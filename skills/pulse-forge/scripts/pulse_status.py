@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Read-only status dashboard for a PulseForge lab directory.
+
+Zero third-party dependencies (Python 3.10+ stdlib only).
+Safely skips symlinks and Windows directory junctions (reparse points).
+Reports:
+  - All `logs/session_*.json` runs (role, tag, state, elapsed, tokens, exit code)
+  - All `manifests/*.json` seals (auto-dispatches `seal_oracle.py` vs `seal_split.py`)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import stat
+import subprocess
+import sys
+from typing import Any
+
+REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def is_link_or_junction(path: pathlib.Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_file_attributes", 0) & REPARSE_ATTR:
+        return True
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    return False
+
+
+def iter_files_safe(root: pathlib.Path) -> list[pathlib.Path]:
+    found: list[pathlib.Path] = []
+    if not root.exists():
+        return found
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = sorted(os.scandir(current), key=lambda e: e.name)
+        except OSError:
+            continue
+        dirs_next: list[pathlib.Path] = []
+        for entry in entries:
+            ep = pathlib.Path(entry.path)
+            if is_link_or_junction(ep):
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                dirs_next.append(ep)
+            elif entry.is_file(follow_symlinks=False):
+                found.append(ep)
+        for d in reversed(dirs_next):
+            stack.append(d)
+    return found
+
+
+def extract_token_usage(stream_path: pathlib.Path) -> dict[str, int] | None:
+    if not stream_path.is_file():
+        return None
+    try:
+        text = stream_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    last_usage: dict[str, int] | None = None
+    for line in text.splitlines():
+        if '"turn.completed"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        usage = obj.get("usage")
+        if isinstance(usage, dict):
+            last_usage = {
+                "input_tokens": int(usage.get("input_tokens", 0)),
+                "output_tokens": int(usage.get("output_tokens", 0)),
+            }
+    return last_usage
+
+
+def verify_manifest_live(manifest_path: pathlib.Path, scripts_dir: pathlib.Path) -> dict[str, Any]:
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"manifest": str(manifest_path), "schema": "unknown", "status": "FAIL", "error": str(exc)}
+
+    schema = str(data.get("schema", ""))
+    if schema == "pulse-forge.split-seal.v1":
+        verifier = scripts_dir / "seal_split.py"
+    elif schema == "pulse-forge.oracle-seal.v1":
+        verifier = scripts_dir / "seal_oracle.py"
+    else:
+        return {"manifest": str(manifest_path), "schema": schema or "unknown", "status": "SKIP"}
+
+    res = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", str(verifier), "verify", "--manifest", str(manifest_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return {
+        "manifest": str(manifest_path),
+        "schema": schema,
+        "status": "PASS" if res.returncode == 0 else "FAIL",
+        "detail": (res.stdout if res.returncode == 0 else res.stderr).strip(),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Read-only status overview for a PulseForge lab directory.")
+    parser.add_argument("lab_root", help="Path to the PulseForge lab root directory.")
+    parser.add_argument("--json", action="store_true", help="Output structured JSON.")
+    args = parser.parse_args(argv)
+
+    lab_root = pathlib.Path(args.lab_root).resolve()
+    if not lab_root.is_dir():
+        print(f"Lab directory not found: {lab_root}", file=sys.stderr)
+        return 1
+
+    scripts_dir = pathlib.Path(__file__).resolve().parent
+    all_files = iter_files_safe(lab_root)
+
+    sessions: list[dict[str, Any]] = []
+    manifests: list[dict[str, Any]] = []
+
+    for fp in all_files:
+        if fp.parent.name == "logs" and fp.name.startswith("session_") and fp.suffix == ".json":
+            try:
+                meta = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if meta.get("schema") != "pulse-forge.session.v1":
+                continue
+            stream_p = pathlib.Path(meta.get("stream_jsonl", ""))
+            usage = extract_token_usage(stream_p) if meta.get("stream_jsonl") else None
+            sessions.append({
+                "tag": meta.get("tag", ""),
+                "role": meta.get("role", ""),
+                "state": meta.get("state", ""),
+                "session_id": meta.get("session_id", ""),
+                "exit_code": meta.get("exit_code"),
+                "elapsed_sec": meta.get("elapsed_sec"),
+                "sandbox": meta.get("sandbox", ""),
+                "input_tokens": usage["input_tokens"] if usage else None,
+                "output_tokens": usage["output_tokens"] if usage else None,
+                "updated_at_utc": meta.get("updated_at_utc", ""),
+            })
+        elif fp.parent.name == "manifests" and fp.suffix == ".json":
+            manifests.append(verify_manifest_live(fp, scripts_dir))
+
+    sessions.sort(key=lambda s: s.get("updated_at_utc", ""))
+    manifests.sort(key=lambda m: m.get("manifest", ""))
+
+    has_seal_fail = any(m["status"] == "FAIL" for m in manifests)
+    summary = {
+        "lab_root": str(lab_root),
+        "session_count": len(sessions),
+        "manifest_count": len(manifests),
+        "seal_status": "FAIL" if has_seal_fail else "PASS",
+        "sessions": sessions,
+        "manifests": manifests,
+    }
+
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    else:
+        print(f"Lab: {lab_root}")
+        print(f"Sessions ({len(sessions)}):")
+        if not sessions:
+            print("  (none)")
+        for s in sessions:
+            tok = (
+                f"in={s['input_tokens']} out={s['output_tokens']}"
+                if s["input_tokens"] is not None
+                else "tokens=n/a"
+            )
+            el = f"{s['elapsed_sec']}s" if s.get("elapsed_sec") is not None else "n/a"
+            print(
+                f"  - [{s['role']}] {s['tag']} | {s['state']} | exit={s['exit_code']} | "
+                f"elapsed={el} | {tok} | sid={s['session_id'] or '-'}"
+            )
+        print(f"Manifests ({len(manifests)}):")
+        if not manifests:
+            print("  (none)")
+        for m in manifests:
+            name = pathlib.Path(m["manifest"]).name
+            print(f"  - {name} ({m['schema']}): {m['status']}")
+
+    return 1 if has_seal_fail else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,18 +1,20 @@
 ---
 name: pulse-forge
 description: >-
-  Orchestrates deep mathematical, algorithmic, formal-verification (e.g., Lean 4),
-  and high-reliability systems research by alternating Mode A (context-isolated
-  pure-math decomposition, OS read-only SHA-256 hard oracles, parallel convergent
-  forging, and hostile double-blind refereeing) with Mode B (zero-baggage clean-room
-  minimal-prompt sparks for lateral theoretical breakthroughs) via OpenAI Codex / GPT.
-  Use when tackling hard research problems, proving theorems, breaking complexity
-  bottlenecks, or running multi-stage verified scientific investigations.
+  Cross-platform dual-track research engine supporting both Formal/Theoretical
+  research (math proofs, algorithms, Lean 4 formal verification) and Empirical/
+  Experimental science (biosignals/BME, chemistry, bioinfo, physics/TS, ML)
+  by alternating Mode B (clean-room minimal-prompt sparks) with Mode A
+  (SHA-256 sealed oracles/splits, convergent solving, and independent
+  double-blind auditing) via OpenAI Codex CLI.
 ---
 
 # PulseForge — 脉冲锻炉双模态科研引擎 (`pulse-forge`)
 
-本技能将高难度数学、理论计算机科学、形式化验证与底层系统科研组织为一套**脉冲式发散—收敛四拍循环架构**，由 Antigravity 担任**主控架构师与最高验收官**，通过物理隔离的工作目录与精确 `SessionId` 调度本地 Codex / GPT 模型分饰三种严格正交的执行角色（`spark` / `solver` / `auditor`）。
+本技能将高难度**双轨科研任务**组织为一套**脉冲式发散—收敛四拍循环架构**，由 Antigravity 担任**主控架构师与最高验收官**，通过物理隔离的工作目录与精确 `SessionId` 调度本地 Codex / GPT 模型分饰三种严格正交的执行角色（`spark` / `solver` / `auditor`）：
+
+- **Track 1 — Formal & Theoretical（理论与形式化轨）**：数学证明、算法复杂度、密码学与 Lean 4 / Coq / SMT 形式化验证。
+- **Track 2 — Empirical & Experimental（通用实证与 ML 轨）**：生物医学工程（EEG/ECG/EMG、医学影像、临床预测）、化学与材料、生物信息学、物理/地学/时序预测、通用机器学习与系统基准（详情见 [empirical_science_protocol.md](./references/empirical_science_protocol.md)）。
 
 ## 1. 核心架构机理：为什么必须双模态脉冲交替
 
@@ -53,7 +55,17 @@ description: >-
 - **Windows**：`%USERPROFILE%\.gemini\config\skills\pulse-forge`（命令中将 `python3` 替换为 `python` 即可）
 - **项目级安装**：`<PROJECT_ROOT>/.agents/skills/pulse-forge`
 
-### 3.1 封印与核验只读硬考卷（`seal_oracle.py`）
+### 3.0 一键建棚（`init_lab.py`）与只读状态总览（`pulse_status.py`）
+
+```bash
+# 初始化双轨实验目录骨架（--track formal 或 empirical）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/init_lab.py" "<LAB_ROOT>" --track empirical --title "<课题标题>"
+
+# 只读汇总全部会话状态、耗时、token 用量与全部 manifest SHA-256 校验状态
+python3 -B -X utf8 "<SKILL_DIR>/scripts/pulse_status.py" "<LAB_ROOT>"
+```
+
+### 3.1 封印与核验只读硬考卷（`seal_oracle.py` & `seal_split.py`）
 
 运行 Python 时**严禁加 `-O`**（保留全部 `assert`）：
 
@@ -64,10 +76,18 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_oracle.py" \
   --out "<清单输出路径.json>" \
   --set-readonly
 
-# 2. 独立核验封存目录是否发生单字节篡改、偷渡文件或缺件（0=无篡改，1=异常）
-python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_oracle.py" \
-  verify "<考卷或封存目录路径>" \
-  --manifest "<清单输出路径.json>"
+# 2. 跨学科防泄漏数据切分校验并封印（支持 --group-col / --time-col / --id-col / --label-col）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_split.py" \
+  seal "<splits.csv>" \
+  --out "<MANIFEST_OUT>/split_manifest.json" \
+  --id-col sample_id \
+  --group-col subject_id \
+  --label-col label \
+  --set-readonly
+
+# 3. 独立核验封存目录或切分清单（0=无篡改/无泄漏，1=异常）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_oracle.py" verify "<考卷路径>" --manifest "<oracle_manifest.json>"
+python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_split.py" verify --manifest "<split_manifest.json>"
 ```
 
 ### 3.2 三角色持久化调度与精确会话恢复（`invoke_research_codex.py`）
@@ -75,6 +95,8 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_oracle.py" \
 每次运行均在目标工作目录 `logs/` 下自动生成 `stream_<Tag>.jsonl`、`final_<Tag>.md`、`stderr_<Tag>.log` 与记录真实 UUID 的 `session_<Tag>.json`：
 - 默认**沿用本机 `~/.codex/config.toml` 的模型与推理档位**，如需覆盖请显式传 `--model` / `--reasoning-effort`；
 - 默认**自动探测 Codex CLI 版本参数**（新版使用 `--approve-for-me`，旧版自动回退兼容）；
+- 支持 `--max-minutes <M>` 与 `--idle-timeout <SEC>` 防卡死熔断（超时终止并返回退出码 `124`）；
+- `--sealed-manifest` 自动识别 `oracle-seal.v1` 与 `split-seal.v1` 清单并在运行前后双重校验；
 - 默认走安全沙箱；仅在需要跨目录工具链且确认环境可控时才显式附加 `--bypass-sandbox`，且 `manifest.json` 必须存放在执行端工作目录之外。
 
 ```bash
@@ -123,4 +145,5 @@ Windows PowerShell 用户亦可直接调用同目录等价脚本 `invoke_researc
 
 - 派发长驻旗舰副总师（工程抽骨、多轨合龙、顶刊总编）或轻量级轻骑兵（`Model="flash"`，1 拖 N 7 分钟增量哨兵、实时公式查新、日志脱水微核验、送审前对账）之前，先读取 [subagent_orchestration.md](./references/subagent_orchestration.md)。
 - 编写第二拍极简点火提问或第四拍纯数学抽骨题面之前，先读取 [prompt_protocols.md](./references/prompt_protocols.md)。
-- 启动或恢复独立双盲首席审稿官（`--role auditor`）之前，先读取 [auditor_rubric.md](./references/auditor_rubric.md)。
+- 启动或恢复理论/形式化轨独立双盲审稿官（`--role auditor`）之前，先读取 [auditor_rubric.md](./references/auditor_rubric.md)。
+- 开展生物医学工程、化学/材料、生信、物理/时序或通用机器学习实证科研之前，先读取 [empirical_science_protocol.md](./references/empirical_science_protocol.md)；启动实证轨独立审计官之前，先读取 [auditor_empirical_rubric.md](./references/auditor_empirical_rubric.md)。

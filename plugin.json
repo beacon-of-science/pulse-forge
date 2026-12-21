@@ -1,11 +1,11 @@
 {
   "name": "pulse-forge",
   "displayName": "PulseForge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "科学の灯塔",
   "homepage": "https://github.com/beacon-of-science/pulse-forge",
   "repository": "https://github.com/beacon-of-science/pulse-forge",
-  "description": "Cross-platform dual-mode research engine alternating clean-room Mode-B sparks with SHA-256 sealed Mode-A convergent solving and independent double-blind auditing via OpenAI Codex CLI.",
+  "description": "Dual-track research engine (Formal/Math + Empirical/Experimental Science) alternating clean-room Mode-B sparks with SHA-256 sealed oracles/splits and independent double-blind auditing via OpenAI Codex CLI.",
   "suggestedPrompts": [
     "使用 PulseForge 流程帮我提纯当前问题并封印只读基准考卷",
     "针对这份 CRYSTAL.md 启动一轮净室 spark 点火并核查文献先例",

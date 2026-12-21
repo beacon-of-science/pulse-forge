@@ -27,6 +27,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from typing import Any
 
 TAG_RE = re.compile(r"^[A-Za-z0-9_\-]+$")
@@ -122,7 +124,7 @@ def detect_workspace_write_flags(runner_prefix: list[str]) -> list[str]:
 
 def verify_sealed_oracle(
     phase_label: str,
-    seal_script: pathlib.Path,
+    scripts_dir: pathlib.Path,
     sealed_manifest: str,
     sealed_target: str,
 ) -> None:
@@ -133,12 +135,20 @@ def verify_sealed_oracle(
         print(f"[{phase_label}] SealedManifest not found: {manifest_path}", file=sys.stderr)
         sys.exit(3)
 
+    verifier_script = scripts_dir / "seal_oracle.py"
+    try:
+        mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if mdata.get("schema") == "pulse-forge.split-seal.v1":
+            verifier_script = scripts_dir / "seal_split.py"
+    except (OSError, json.JSONDecodeError):
+        pass
+
     cmd = [
         sys.executable,
         "-B",
         "-X",
         "utf8",
-        str(seal_script),
+        str(verifier_script),
         "verify",
         "--manifest",
         str(manifest_path.resolve()),
@@ -250,6 +260,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--bypass-sandbox", action="store_true", help="Disable Codex approvals and sandbox (use with care).")
     p.add_argument("--allow-ai-identity", action="store_true", help="Disable the IDENTITY_SHIELD prompt check.")
+    p.add_argument("--max-minutes", type=float, default=0.0, help="Kill process after this many minutes (0 = unlimited).")
+    p.add_argument("--idle-timeout", type=int, default=0, help="Kill process if stdout is silent for this many seconds (0 = unlimited).")
     p.add_argument("--codex-bin", default="", help="Optional explicit path/name for the codex executable.")
     p.add_argument("--dry-run", action="store_true", help="Validate inputs, write session metadata, and print command without running Codex.")
     return p
@@ -322,8 +334,8 @@ def main(argv: list[str] | None = None) -> int:
 
     saved_prompt_path.write_text(prompt_text, encoding="utf-8")
 
-    seal_script = pathlib.Path(__file__).resolve().parent / "seal_oracle.py"
-    verify_sealed_oracle("PREFLIGHT", seal_script, args.sealed_manifest, args.sealed_target)
+    scripts_dir = pathlib.Path(__file__).resolve().parent
+    verify_sealed_oracle("PREFLIGHT", scripts_dir, args.sealed_manifest, args.sealed_target)
 
     cmd: list[str] = [*runner_prefix, "exec"]
     if is_resume:
@@ -373,6 +385,9 @@ def main(argv: list[str] | None = None) -> int:
         "stream_jsonl": str(stream_path),
         "final_markdown": str(final_path),
         "stderr_log": str(stderr_path),
+        "max_minutes": args.max_minutes if args.max_minutes > 0 else None,
+        "idle_timeout_sec": args.idle_timeout if args.idle_timeout > 0 else None,
+        "elapsed_sec": None,
         "pid": 0,
         "updated_at_utc": "",
         "exit_code": None,
@@ -391,6 +406,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     exit_code = 1
+    timeout_reason: str | None = None
+    start_mono = time.monotonic()
+    last_activity = [start_mono]
+    stop_event = threading.Event()
+    max_sec = args.max_minutes * 60.0 if args.max_minutes > 0 else 0.0
+    idle_sec = float(args.idle_timeout) if args.idle_timeout > 0 else 0.0
+
     with (
         saved_prompt_path.open("r", encoding="utf-8") as prompt_fh,
         stderr_path.open("w", encoding="utf-8") as stderr_fh,
@@ -413,26 +435,64 @@ def main(argv: list[str] | None = None) -> int:
         print(f"PULSEFORGE_{args.role.upper()}_{args.tag}_PID={proc.pid}", flush=True)
         print(f"PULSEFORGE_WORKDIR={work_dir}", flush=True)
 
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            stream_fh.write(line)
-            stream_fh.flush()
-            if '"thread.started"' in line:
-                m = THREAD_ID_RE.search(line)
-                if m:
-                    meta["session_id"] = m.group(1)
-                    write_session_meta(session_meta_path, meta)
-                    print(f"PULSEFORGE_SESSION_ID={meta['session_id']}", flush=True)
-            if '"turn.started"' in line or '"turn.completed"' in line:
-                print(line.rstrip("\r\n"), flush=True)
+        def _watchdog() -> None:
+            nonlocal timeout_reason
+            while not stop_event.wait(0.25):
+                if proc.poll() is not None:
+                    return
+                now = time.monotonic()
+                if max_sec > 0 and (now - start_mono) >= max_sec:
+                    timeout_reason = "TIMEOUT"
+                elif idle_sec > 0 and (now - last_activity[0]) >= idle_sec:
+                    timeout_reason = "IDLE_TIMEOUT"
+                if timeout_reason:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=3)
+                    except (OSError, subprocess.SubprocessError):
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                    return
 
-        exit_code = proc.wait()
+        wd_thread: threading.Thread | None = None
+        if max_sec > 0 or idle_sec > 0:
+            wd_thread = threading.Thread(target=_watchdog, daemon=True)
+            wd_thread.start()
 
-    meta["state"] = "COMPLETED" if exit_code == 0 else "FAILED"
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                last_activity[0] = time.monotonic()
+                stream_fh.write(line)
+                stream_fh.flush()
+                if '"thread.started"' in line:
+                    m = THREAD_ID_RE.search(line)
+                    if m:
+                        meta["session_id"] = m.group(1)
+                        write_session_meta(session_meta_path, meta)
+                        print(f"PULSEFORGE_SESSION_ID={meta['session_id']}", flush=True)
+                if '"turn.started"' in line or '"turn.completed"' in line:
+                    print(line.rstrip("\r\n"), flush=True)
+
+            exit_code = proc.wait()
+        finally:
+            stop_event.set()
+            if wd_thread is not None:
+                wd_thread.join(timeout=2)
+
+    meta["elapsed_sec"] = round(time.monotonic() - start_mono, 2)
+    if timeout_reason:
+        meta["state"] = timeout_reason
+        exit_code = 124
+        print(f"[BLOCKED: {timeout_reason}] Process terminated after {meta['elapsed_sec']}s.", file=sys.stderr)
+    else:
+        meta["state"] = "COMPLETED" if exit_code == 0 else "FAILED"
     meta["exit_code"] = exit_code
     write_session_meta(session_meta_path, meta)
 
-    verify_sealed_oracle("POSTFLIGHT", seal_script, args.sealed_manifest, args.sealed_target)
+    verify_sealed_oracle("POSTFLIGHT", scripts_dir, args.sealed_manifest, args.sealed_target)
 
     if final_path.is_file():
         final_msg = final_path.read_text(encoding="utf-8", errors="replace").strip()

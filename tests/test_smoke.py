@@ -16,6 +16,9 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "pulse-forge" / "scripts"
 SEAL_SCRIPT = SCRIPTS_DIR / "seal_oracle.py"
+SEAL_SPLIT_SCRIPT = SCRIPTS_DIR / "seal_split.py"
+PULSE_STATUS_SCRIPT = SCRIPTS_DIR / "pulse_status.py"
+INIT_LAB_SCRIPT = SCRIPTS_DIR / "init_lab.py"
 INVOKE_SCRIPT = SCRIPTS_DIR / "invoke_research_codex.py"
 
 
@@ -279,6 +282,167 @@ class PulseForgeSmokeTests(unittest.TestCase):
         )
         self.assertEqual(res_preflight.returncode, 3)
         self.assertIn("SEAL_VIOLATION_PREFLIGHT", res_preflight.stderr)
+
+    def test_seal_split_valid_and_leakage_blocks(self) -> None:
+        # 1. Valid disjoint subject_id + strict forward timestamp + distinct IDs
+        valid_csv = self.tmp / "splits_ok.csv"
+        valid_csv.write_text(
+            "sample_id,subject_id,timestamp,label,split\n"
+            "r1,S1,100,0,train\n"
+            "r2,S1,101,1,train\n"
+            "r3,S2,102,0,train\n"
+            "r4,S3,200,1,val\n"
+            "r5,S4,300,0,test\n"
+            "r6,S4,301,1,test\n",
+            encoding="utf-8",
+        )
+        manifest = self.tmp / "split_ok.json"
+        res_seal = self._run_py(
+            SEAL_SPLIT_SCRIPT, "seal", str(valid_csv),
+            "--out", str(manifest),
+            "--id-col", "sample_id",
+            "--group-col", "subject_id",
+            "--time-col", "timestamp",
+            "--label-col", "label",
+            "--seed", "42",
+            "--set-readonly",
+        )
+        self.assertEqual(res_seal.returncode, 0, res_seal.stderr)
+        seal_data = json.loads(res_seal.stdout)
+        self.assertEqual(seal_data["status"], "SEALED")
+        self.assertEqual(seal_data["group_counts"], {"test": 1, "train": 2, "val": 1})
+
+        res_ver = self._run_py(SEAL_SPLIT_SCRIPT, "verify", "--manifest", str(manifest))
+        self.assertEqual(res_ver.returncode, 0, res_ver.stderr)
+        self.assertEqual(json.loads(res_ver.stdout)["status"], "PASS")
+
+        # 2. Tamper 1 byte -> verify fails
+        os.chmod(valid_csv, stat.S_IREAD | stat.S_IWRITE)
+        valid_csv.write_text(
+            valid_csv.read_text(encoding="utf-8").replace("r6,S4,301,1,test", "r6,S4,301,0,test"),
+            encoding="utf-8",
+        )
+        res_tamper = self._run_py(SEAL_SPLIT_SCRIPT, "verify", "--manifest", str(manifest))
+        self.assertEqual(res_tamper.returncode, 1)
+        self.assertIn("SHA256_MISMATCH", res_tamper.stderr)
+
+        # 3. Group leakage (S1 in both train and test) -> blocked
+        grp_leak = self.tmp / "grp_leak.csv"
+        grp_leak.write_text(
+            "sample_id,subject_id,split\n"
+            "r1,S1,train\n"
+            "r2,S1,test\n",
+            encoding="utf-8",
+        )
+        res_grp = self._run_py(
+            SEAL_SPLIT_SCRIPT, "seal", str(grp_leak),
+            "--out", str(self.tmp / "m_grp.json"),
+            "--id-col", "sample_id",
+            "--group-col", "subject_id",
+        )
+        self.assertEqual(res_grp.returncode, 1)
+        self.assertIn("GROUP_LEAKAGE", res_grp.stderr)
+
+        # 4. Time leakage (test earlier than train) -> blocked
+        time_leak = self.tmp / "time_leak.csv"
+        time_leak.write_text(
+            "sample_id,timestamp,split\n"
+            "r1,200,train\n"
+            "r2,150,test\n",
+            encoding="utf-8",
+        )
+        res_time = self._run_py(
+            SEAL_SPLIT_SCRIPT, "seal", str(time_leak),
+            "--out", str(self.tmp / "m_time.json"),
+            "--id-col", "sample_id",
+            "--time-col", "timestamp",
+        )
+        self.assertEqual(res_time.returncode, 1)
+        self.assertIn("TIME_LEAKAGE", res_time.stderr)
+
+        # 5. Duplicate sample_id within same split -> blocked
+        dup_id = self.tmp / "dup_id.csv"
+        dup_id.write_text(
+            "sample_id,split\n"
+            "r1,train\n"
+            "r1,train\n"
+            "r2,test\n",
+            encoding="utf-8",
+        )
+        res_dup = self._run_py(
+            SEAL_SPLIT_SCRIPT, "seal", str(dup_id),
+            "--out", str(self.tmp / "m_dup.json"),
+            "--id-col", "sample_id",
+        )
+        self.assertEqual(res_dup.returncode, 1)
+        self.assertIn("Duplicate sample ID", res_dup.stderr)
+
+    def test_init_lab_and_pulse_status(self) -> None:
+        lab = self.tmp / "emp_lab"
+        res_init = self._run_py(INIT_LAB_SCRIPT, str(lab), "--track", "empirical", "--title", "Demo Empirical Lab")
+        self.assertEqual(res_init.returncode, 0, res_init.stderr)
+        self.assertTrue((lab / "CRYSTAL_stage0.md").is_file())
+        self.assertTrue((lab / "sealed_oracle").is_dir())
+        self.assertTrue((lab / "manifests").is_dir())
+        self.assertTrue((lab / "stage1_solver").is_dir())
+
+        # Create a valid split manifest inside lab/manifests
+        splits = lab / "sealed_oracle" / "splits.csv"
+        splits.write_text("sample_id,subject_id,split\na,S1,train\nb,S2,test\n", encoding="utf-8")
+        split_manifest = lab / "manifests" / "split_manifest.json"
+        self.assertEqual(
+            self._run_py(SEAL_SPLIT_SCRIPT, "seal", str(splits), "--out", str(split_manifest), "--group-col", "subject_id", "--id-col", "sample_id").returncode,
+            0,
+        )
+
+        # Run solver stub referencing split-seal.v1 manifest (tests auto-dispatch!)
+        stub_modern = _make_stub_codex(self.tmp, "modern")
+        res_run = self._run_py(
+            INVOKE_SCRIPT,
+            "--role", "solver",
+            "--tag", "T_SPLIT_RUN",
+            "--lab-root", str(lab),
+            "--sealed-manifest", str(split_manifest),
+            "--prompt", "Run experiment.",
+            "--codex-bin", str(stub_modern),
+        )
+        self.assertEqual(res_run.returncode, 0, res_run.stderr)
+
+        # pulse_status.py --json verifies both session and manifest
+        res_status = self._run_py(PULSE_STATUS_SCRIPT, str(lab), "--json")
+        self.assertEqual(res_status.returncode, 0, res_status.stderr)
+        st = json.loads(res_status.stdout)
+        self.assertEqual(st["session_count"], 1)
+        self.assertEqual(st["manifest_count"], 1)
+        self.assertEqual(st["seal_status"], "PASS")
+        self.assertEqual(st["sessions"][0]["tag"], "T_SPLIT_RUN")
+
+    def test_idle_timeout_circuit_breaker(self) -> None:
+        lab = self.tmp / "timeout_lab"
+        lab.mkdir()
+        slow_stub = self.tmp / "stub_slow.py"
+        slow_stub.write_text(
+            "import sys, time\n"
+            "if sys.argv[1:3] == ['exec', '--help']:\n"
+            "    print('--approve-for-me')\n"
+            "    sys.exit(0)\n"
+            "time.sleep(10)\n",
+            encoding="utf-8",
+        )
+        res = self._run_py(
+            INVOKE_SCRIPT,
+            "--role", "solver",
+            "--tag", "T_SLOW",
+            "--lab-root", str(lab),
+            "--idle-timeout", "1",
+            "--prompt", "Wait forever.",
+            "--codex-bin", str(slow_stub),
+        )
+        self.assertEqual(res.returncode, 124)
+        self.assertIn("IDLE_TIMEOUT", res.stderr)
+        meta = json.loads((lab / "logs" / "session_T_SLOW.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["state"], "IDLE_TIMEOUT")
+        self.assertEqual(meta["exit_code"], 124)
 
 
 if __name__ == "__main__":

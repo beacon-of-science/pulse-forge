@@ -7,7 +7,10 @@
 
 简体中文 | [English](./README.en.md)
 
-配合 Antigravity 和本地 OpenAI Codex CLI 使用的多阶段科研工作流，用来处理数学证明、算法设计、Lean 4 形式化验证和底层系统问题。
+配合 Antigravity 和本地 OpenAI Codex CLI 使用的双轨科研工作流，同时支持两类任务：
+
+- **理论与形式化（`formal`）**：数学证明、算法设计、Lean 4 形式化验证与底层系统不变量。
+- **通用实证与 ML（`empirical`）**：生物医学工程（EEG/ECG/影像/临床）、化学与材料、生物信息学、物理/时序预测与通用机器学习实验。
 
 ## 背景
 
@@ -35,9 +38,11 @@ flowchart LR
 3. **文献查新**：拿候选想法检索公开论文，先排除已有工作。检索不到只表示暂未发现，不能当作原创证明。
 4. **`solver` 与独立 `auditor`**：`solver` 绑定只读考卷完成证明和实现，运行前后都会校验 SHA-256 清单。之后由另一个隔离在 `_independent_auditor/` 下的 `auditor` 会话编写反例脚本复核，直到没有阻断性问题为止。
 
-## 一次完整的试跑记录
+## 两次完整的试跑记录
 
-项目以循环图 `C_n(1, d)` 的精确独立数 `α(C_n(1, d))`（`n ≥ 4`，`2 ≤ d ≤ floor(n/2)`）为题跑完了一轮完整流程：
+### 1. 理论轨：循环图 `C_n(1, d)` 精确独立数
+
+以 `α(C_n(1, d))`（`n ≥ 4`，`2 ≤ d ≤ floor(n/2)`）为题跑完了一轮完整流程：
 
 | 阶段 | 记录 |
 | --- | --- |
@@ -47,6 +52,19 @@ flowchart LR
 | 4. `solver` 与 `auditor` | `solver` 将候选搜索缩减到最多 2 条格线（8 个候选点），外部只读考卷 `417/417` 通过（`1.22 ms`）。独立 `auditor` 另写脚本验证了 `n ≤ 60` 的全部 841 组图、12,033 组对偶定向和最高 4,096 位大整数，评定为 L3 通过，同时指出万亿级样例的回归测试盲区与过渡文档中缺少下界依据的措辞，并补充了仅求数值时只需 1 条格线（4 候选）的推论。 |
 
 流程结束后再次运行 `seal_oracle.py verify`，考卷文件无改动。
+
+### 2. 实证轨：合成多受试者生理信号分类（见 [`examples/empirical-biosignal/`](./examples/empirical-biosignal/)）
+
+构造 `18` 名受试者、`432` 条窗口特征（含强个体基线漂移与在测试集上反转方向的 `device_batch` 伪影），并用 `seal_split.py` 锁定严格跨被试切分：
+
+| 方案 / 对照 | 测试集 AUROC | 测试集 Subject Macro-F1 |
+| --- | ---: | ---: |
+| 随机错切分基线（有泄漏） | `0.7919` | — |
+| 仅 `device_batch`（诚实切分） | `0.1806` | `0.1762` |
+| `A0` 全 6 特征全局 Z | `0.3017` | `0.3053` |
+| `A4` 4 频带 + 被试内无标签 Z | `1.0000` | `1.0000` |
+
+独立 `auditor` 核验了双清单 SHA-256 零篡改、`100` 次测试行乱序与单被试独立推理误差为 `0.0`，给出 **黄灯局部纠偏（L3）**：同时指出外部考卷仅 3 次单侧置换（`mean AUROC = 0.2595`）检验力偏弱，补充了“仅被试内减均值”对照（`Subject Macro-F1 = 0.9861`）和单窗推理反例（全部 72 窗退化为常数 `0.5117`），明确限制结论边界。
 
 ## 安装与使用
 
@@ -161,11 +179,16 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
 ```text
 pulse-forge/
 ├── plugin.json
+├── ROADMAP.md
+├── examples/empirical-biosignal/
 ├── skills/pulse-forge/
 │   ├── SKILL.md
 │   ├── references/
 │   └── scripts/
+│       ├── init_lab.py
 │       ├── seal_oracle.py
+│       ├── seal_split.py
+│       ├── pulse_status.py
 │       ├── invoke_research_codex.py
 │       └── invoke_research_codex.ps1
 ├── tests/test_smoke.py
