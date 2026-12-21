@@ -38,7 +38,7 @@ flowchart LR
 3. **文献查新**：拿候选想法检索公开论文，先排除已有工作。检索不到只表示暂未发现，不能当作原创证明。
 4. **`solver` 与独立 `auditor`**：`solver` 绑定只读考卷完成证明和实现，运行前后都会校验 SHA-256 清单。之后由另一个隔离在 `_independent_auditor/` 下的 `auditor` 会话编写反例脚本复核，直到没有阻断性问题为止。
 
-## 两次完整的试跑记录
+## 三次完整的公开试跑记录
 
 ### 1. 理论轨：循环图 `C_n(1, d)` 精确独立数（见 [`examples/formal-circulant/`](./examples/formal-circulant/)）
 
@@ -53,18 +53,36 @@ flowchart LR
 
 流程结束后再次运行 `seal_oracle.py verify`，考卷文件无改动。
 
-### 2. 实证轨：合成多受试者生理信号分类（见 [`examples/empirical-biosignal/`](./examples/empirical-biosignal/)）
+### 2. 实证轨（拦截假高分与幻觉）：SMARTED（Zenodo `6900984`，见 [`examples/empirical-smarted/`](./examples/empirical-smarted/)）
 
-构造 `18` 名受试者、`432` 条窗口特征（含强个体基线漂移与在测试集上反转方向的 `device_batch` 伪影），并用 `seal_split.py` 锁定严格跨被试切分：
+在公开多人群智能手表生理情绪数据集（`AG` 8 / `PwPD` 9 / `YG` 7，共 `24` 名合格被试、`501` 个 60 s 非重叠窗，固定流程 `Rest_1 -> Video_Positivi -> Rest_2 -> Video_Negativi`）上，用 `seal_split.py --fold-col` 锁定 5 折人群分层 `GroupKFold`，跑完两轮完整辩证闭环：
 
-| 方案 / 对照 | 测试集 AUROC | 测试集 Subject Macro-F1 |
-| --- | ---: | ---: |
-| 随机错切分基线（有泄漏） | `0.7919` | — |
-| 仅 `device_batch`（诚实切分） | `0.1806` | `0.1762` |
-| `A0` 全 6 特征全局 Z | `0.3017` | `0.3053` |
-| `A4` 4 频带 + 被试内无标签 Z | `1.0000` | `1.0000` |
+| 设定 / 查获的捷径 | OOF AUROC | 关键结论 |
+| --- | ---: | --- |
+| `q_delta` 皮温分母查表（`spark` 揪出） | `0.9473` | 静息点数不同留下的 `0.01 °C` 均值约分指纹（原值 `0.7667`） |
+| HR 长度代理（`auditor` 揪出） | `0.7772` | 仅靠 `hr_mean_delta` + `hr_std` 即可恢复协议长度代理 |
+| 纯静息运动（`Rest_1` vs `Rest_2`） | `0.6823` | 无视频阶段仅靠运动即可分离（`p = 0.0350`） |
+| `st_delta` 单特征（窗级假置换 `p = 0.0002`） | `0.6567` | 整段重训 `p = 0.1020`；统一 `Rest_1` 锚点后跌成 `0.4961`（`p = 0.9366`） |
+| `st_delta_equal_rest_last3`（LR 折外） | `0.3137` | 无模型原始温差实为 `0.5463`（精确 `p = 0.5478`），`0.3137` 源于跨折方向失配 |
+| **主干净模型（`gsr_log_plus_hrv_delta`）** | **`0.5258`** | `Macro-F1 = 0.5357`，1,999 次整段重训 `p = 0.7130`；精确播放 + 自评 `0.5502` |
 
-独立 `auditor` 核验了双清单 SHA-256 零篡改、`100` 次测试行乱序与单被试独立推理误差为 `0.0`，给出 **黄灯局部纠偏（L3）**：同时指出外部考卷仅 3 次单侧置换（`mean AUROC = 0.2595`）检验力偏弱，补充了“仅被试内减均值”对照（`Subject Macro-F1 = 0.9861`）和单窗推理反例（全部 72 窗退化为常数 `0.5117`），明确限制结论边界。
+`R1` 审计给出 `YELLOW / L2`（还查出 `video.txt` 仅覆盖 `52.35%` 窗口时间、`eval_oracle.py` 未传播负控失败退出码）；经 `evolve_oracle.py` 进化出 `oracle_v2` 并逐条销账后，`R2` 复审确认 8 项全部关闭（23 项故障注入全拦截），给出 **`GREEN / L2`**。
+
+### 3. 实证轨（去重查雷后验出 L3 独立信号）：QoL_Stress v1.1（Zenodo `24345701`，见 [`examples/empirical-qol-stress/`](./examples/empirical-qol-stress/)）
+
+在公开单导联 ECG + 可穿戴 EDA 压力数据集上，双净室 `dialectic_spark.py` 事前揪出 **官方 v1.1 发布包内含 `14` 个完全相同的重复 EDA 扫描对**（涉 8 名重复受试者，纯查表记忆可达 `AUROC = 0.6932`）、`5` 次时间倒跳及 `0.5–2.5 s` 间隔过滤漏洞。保留 `v1` 不动，按重复连通簇严格去重到 **`52` 名 100% 唯一受试者（`104` 条唯一 SHA-256 EDA 记录）** 并重建 `4–7 s` 分箱差分后：
+
+| 模型 / 对照 | OOF AUROC | Macro-F1 | 同人配对胜率 | 关键检验 |
+| --- | ---: | ---: | ---: | --- |
+| 水平均值 `eda_scl_mean`（复现原 README） | `0.5152` | `0.5460` | `0.4808` | 均值无差异 |
+| 五列混杂模型（时长/有效率/样本数/年龄/设备） | `0.6128` | `0.6191` | `0.6154` | 与主模型预测 `r = 0.0313`（几乎正交） |
+| **主模型 `eda_disp3_log1p`（单记录在线）** | **`0.6568`** | **`0.6627`** | **`0.7885` (41/52)** | 95% CI `[0.5640, 0.7404]`；2,000 次重训 `p = 0.02499` |
+| 全剔除重复代表（仅 `45` 名绝对干净人） | **`0.6519`** | — | — | 排除归属争议后依然稳健 |
+| **`ECG + EDA` 多模态融合（单记录在线）** | **`0.6775`** | `0.6141` | **`0.7885`** | 双向跨设备 `0.5992 / 0.7067` |
+| **EDA 波动 + 两列质控（条件回归）** | **`0.7064`** | — | — | 偏相关 **`r = 0.487`**，联合 **`p = 0.000210`**，**`OR = 3.64`** |
+| 离线配对中心化 `eda_disp3_log1p`* | **`0.8240`** | **`0.8077`** | **`0.8077` (42/52)** | *含双记录 1:1 平衡先验，仅作离线诊断 |
+
+独立审计给出 **`YELLOW / L3`**（`0 P0`，如实保留 `relax -> stress` 固定顺序和 `STAI-S` 剂量反应未显著 `p = 0.4767 / 0.2306` 的协议边界）。
 
 ## 安装与使用
 
@@ -170,7 +188,7 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
 ## 实现说明
 
 - 调度与校验脚本仅依赖 Python 标准库，支持 Windows / macOS / Linux。Windows 下遇到 `codex.cmd` 时会直接调用 `node.exe` 和 `codex.js`，避免 `cmd.exe` 引号解析问题；`invoke_research_codex.ps1` 已同步 `-Stance`、`-MaxMinutes`、`-IdleTimeout` 与 `split-seal.v1` 自动分派。
-- `seal_split.py` 支持单次 `train/val/test` 切分与 `--fold-col` 多折交叉验证（GroupKFold / LOSO 与 `--ordered-folds` 时间滚动折）防泄漏校验；`eval_controls.py` 提供双侧置换检验、双侧 Label-Shuffle 核验与预测塌缩检测。
+- `seal_split.py` 支持单次 `train/val/test` 切分与 `--fold-col` 多折交叉验证（GroupKFold / LOSO 与 `--ordered-folds` 时间滚动折）防泄漏校验；`eval_controls.py` 提供双侧置换检验（`v1.2.1` 新增 `--block-col` 整段互换）、双侧 Label-Shuffle 核验（`v1.2.1` 新增 `--max-single-dev` / `--max-std` 离群与方差门禁）及预测塌缩检测。
 - `v1.2` 引入辩证对抗闭环：`dialectic_spark.py` 支持双净室正反对撞，`audit_verdict.py` 校验 `audit_verdict_<TAG>.json` 一致性并生成按严重度排序的销账提示词，`evolve_oracle.py` 在保留历史考卷只读的前提下追加反例生成新版考卷并记录 `lineage`。
 - 启动时探测 `codex exec --help` 自动选择审批参数（`--approve-for-me` 或旧版回退），未显式传入 `--model` 或 `--reasoning-effort` 时沿用 `~/.codex/config.toml`。
 - 参考文档使用抽象子代理档位（`inherit` / `pro` 与 `flash`），不绑定具体模型版本名。
@@ -184,7 +202,8 @@ pulse-forge/
 ├── ROADMAP.md
 ├── examples/
 │   ├── formal-circulant/
-│   └── empirical-biosignal/
+│   ├── empirical-smarted/
+│   └── empirical-qol-stress/
 ├── skills/pulse-forge/
 │   ├── SKILL.md
 │   ├── references/

@@ -15,7 +15,7 @@
 - [x] **超时熔断**：`invoke_research_codex.py` 支持 `--max-minutes` 与 `--idle-timeout`（超时返回退出码 `124`），并自动分派 `oracle-seal.v1` / `split-seal.v1` 校验。
 - [x] **`scripts/pulse_status.py`**：只读实验室状态面板（会话状态、耗时、token 用量、实时 manifest 核验）。
 - [x] **`scripts/init_lab.py`**：支持 `--track formal` 与 `--track empirical` 一键初始化实验目录。
-- [x] **实证样板间**：`examples/empirical-biosignal/`（合成多受试者生理信号 + 批次混杂反转完整四拍实测记录）。
+- [x] **实证样板间**：替换早期合成样例为两套真实公开 Zenodo 数据集实测档案——`examples/empirical-smarted/`（Zenodo `6900984`，假高分拦截与 `R1 -> R2` 闭环）与 `examples/empirical-qol-stress/`（Zenodo `24345701`，官方重复泄漏去重与 `L3` 独立信号验证）。
 - [x] **理论数学样板间**：整理脱敏后的 `C_n(1, d)` 四拍样例补入 `examples/formal-circulant/`。
 
 ## v1.1.1 — 工程稳健化与实证负控工具化（已完成）

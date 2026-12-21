@@ -1,0 +1,104 @@
+{
+  "schema": "pulse-forge.audit-verdict.v1",
+  "tag": "AUDIT_SMARTED_R1",
+  "track": "empirical",
+  "round": 1,
+  "created_at_utc": "2026-12-21T09:32:23.139Z",
+  "light": "YELLOW",
+  "evidence_level": "L2",
+  "summary": "黄灯局部纠偏。双封印核验通过，主模型 AUROC 0.5258、整段重训 p = 0.7130。未发现主路径跨被试或直接标签泄漏。阶段标签覆盖非播放时间，主输入仍带协议长度信息，验收程序可漏报负控失败。末 3 点温差的反向表现符合跨折方向失配，不能据此推断稳定的物理反向变化。",
+  "seal_verified": true,
+  "blocking_issues": [
+    {
+      "id": "R1-01",
+      "severity": "P1",
+      "title": "阶段标签覆盖非播放区间，相同采集分钟不保证相同观看时间",
+      "location": "build_dataset.py:124-141,159-167,231-235 | raw_data/README.txt:30-44 | stage1_solver/run_experiments.py:233-237 | stage1_solver/EXPERIMENT_REPORT.md:3,108 | sealed_oracle/smarted_windows.csv:26,89,99-100",
+      "repro_cmd": "python -B -X utf8 audit_raw.py",
+      "evidence": "288 段视频覆盖 15737.392/30060 秒。501 窗中 47 窗零覆盖、219 窗不足 30 秒。214 对中 41 对至少一窗零覆盖，双方均达 30 秒仅 71 对。见 raw.txt 和 window_checks.csv。",
+      "status": "OPEN"
+    },
+    {
+      "id": "R1-02",
+      "severity": "P1",
+      "title": "可从 HR 输入恢复协议长度代理，皮温最小分母不唯一对应静息点数",
+      "location": "build_dataset.py:84-103,174-175,189-193 | stage1_solver/run_experiments.py:46,97-106 | STAGE3_SCREENING.md:15,24-26 | _sparks/spark_20261221_085223_SMARTED_S1_CON/chronology_audit.py:84-95,102-134",
+      "repro_cmd": "python -B -X utf8 audit_raw.py",
+      "evidence": "仅用 hr_mean_delta 与 hr_std 的事后分母代理 AUROC 0.7772，配对 0.7727。未证明现有 LR 利用该规律。皮温 q 原值 AUROC 0.7667，按训练标签平滑查表后 0.9473，仅 206/501 个 q 等于真实静息点数。",
+      "status": "OPEN"
+    },
+    {
+      "id": "R1-03",
+      "severity": "P1",
+      "title": "外层评估可漏报负控失败，已存结果校验未覆盖全部键及指标",
+      "location": "sealed_oracle/eval_oracle.py:172-209,223-233 | stage1_solver/run_experiments.py:305-319 | stage1_solver/verify_results.py:20-47,50-79 | pulse-forge/scripts/eval_controls.py:312-349",
+      "repro_cmd": "python -B -X utf8 audit_grid.py\npython -B -X utf8 audit_checks.py",
+      "evidence": "合成五个 1 的打乱分数令内层 FAIL，外层仍 OK 且退出码 0，见 oracle_counterexample.json。交替极值可通过均值门槛。内存破坏网格 ID、被试均值、正样本数和置换汇总唯一性后 verify_results 仍通过。两组真实负控独立复核均通过。",
+      "status": "OPEN"
+    },
+    {
+      "id": "R1-04",
+      "severity": "P2",
+      "title": "反向重训统计量缺少原始单调方向与多重比较对照",
+      "location": "stage1_solver/run_experiments.py:141,188-206,355-365 | stage1_solver/statistics_oof.py:52-57,74-79 | stage1_solver/make_report.py:203,207 | stage1_solver/EXPERIMENT_REPORT.md:38,43,47,97",
+      "repro_cmd": "python -B -X utf8 audit_direction.py\npython -B -X utf8 audit_grid.py",
+      "evidence": "末 3 点原始温差 AUROC 0.546255，穷举 p = 9189852/16777216。五折系数 +----，留出原始秩方向 -++++，模型 AUROC 0.313701。模型双侧 p = 0.0220 适用于流程偏离 0.5。仅按五项次要重训作 Holm 校正得 0.110，同批最大偏差 p = 0.142。原报告已注明探索性。",
+      "status": "OPEN"
+    },
+    {
+      "id": "R1-05",
+      "severity": "P2",
+      "title": "交换性、固定分数检验和队列分层需要限定解释",
+      "location": "STAGE3_SCREENING.md:6,17,19,30 | _sparks/spark_20261221_085223_SMARTED_S1_CON/audit_controls.py:61-78,110,125 | stage1_solver/EXPERIMENT_REPORT.md:5-13,71-74 | stage1_solver/make_report.py:177-183",
+      "repro_cmd": "python -B -X utf8 audit_direction.py\npython -B -X utf8 audit_checks.py",
+      "evidence": "20/24 人正段更长，全部交换中仅 4840/16777216 达到观测类别数失衡程度。三维皮温同批 1999 次固定分数 p = 0.0210，完整重训 p = 0.1100。三队列沿用原折，未做外部队列验证。",
+      "status": "OPEN"
+    },
+    {
+      "id": "R1-06",
+      "severity": "P3",
+      "title": "v1 清单未覆盖末 3 点所需的原始有序序列",
+      "location": "stage1_solver/equal_rest.py:54-67 | stage1_solver/run_experiments.py:64-71,395-403 | manifests/oracle_v1_manifest.json:1-24",
+      "repro_cmd": "python -B -X utf8 audit_raw.py",
+      "evidence": "本地原始数据与压缩包逐字节一致。内存中仅逆转每段温度值顺序，48 段全均值仍匹配，490 窗基线改变，AUROC 变为 0.7491。该反例说明封印范围有限，未发现实际篡改。",
+      "status": "OPEN"
+    },
+    {
+      "id": "R1-07",
+      "severity": "P3",
+      "title": "过滤后的 RR 差分跨越无效记录",
+      "location": "build_dataset.py:145-155,178 | stage1_solver/run_experiments.py:97-106 | sealed_oracle/smarted_windows.csv:44",
+      "repro_cmd": "python -B -X utf8 audit_raw.py",
+      "evidence": "169 窗出现 386 个跨缺口差分。第 44 行 RMSSD 由 0.251681 秒变为仅相邻有效对的 0.164016 秒。替换该项后主模型 AUROC 0.5252、Macro-F1 0.5331。",
+      "status": "OPEN"
+    },
+    {
+      "id": "R1-08",
+      "severity": "P3",
+      "title": "跨折同日计数单位和加皮温消融的舍入口径需修正",
+      "location": "STAGE3_SCREENING.md:20 | _sparks/spark_20261221_085223_SMARTED_S1_CON/chronology_audit.py:218-220 | stage1_solver/run_experiments.py:154-155 | stage1_solver/make_report.py:250 | stage1_solver/EXPERIMENT_REPORT.md:141",
+      "repro_cmd": "python -B -X utf8 audit_raw.py\npython -B -X utf8 audit_checks.py",
+      "evidence": "6 个跨折日期共 8 对被试，未见会话重叠。加入皮温时既变更基线也变更舍入。统一 0.01 度舍入的全段与末 3 点 AUROC 为 0.6034 和 0.4950，均不舍入为 0.6033 和 0.4951。",
+      "status": "OPEN"
+    }
+  ],
+  "verified_claims": [
+    "两项指定 verify 前后四次均 PASS，退出码均为 0。Oracle 三件及两份清单前后哈希一致。501 窗、24 人、5 折，被试跨折重叠为 0。",
+    "576 份传感器文件与本地压缩包一致，重建 11523 个特征值全匹配。104 组预测向量最大差 0，1368 行指标、32 项置换汇总核对通过。",
+    "主 LR AUROC 0.525768，Macro-F1 0.535722，整段重训 1425/1999 次达到或超过观测偏差，双侧 p = 0.7130。214 对同分钟重训 AUROC 0.5214，p = 0.7665。",
+    "st_delta_equal_rest_last3 0.3137、st_delta_common_rest1 0.4961、gsr_log_ratio 0.3444、motion_only_delta 0.6466 均复现。原六列整段重训 1999 次逐次匹配。",
+    "501 窗乱序及逐行独立推理最大绝对差均为 1.11e-16。封存评估器真实整段与行级各 10 次打乱均通过，均值分别为 0.4983、0.5026。仅训练标签打乱各 100 次的均值分别为 0.5003、0.5006。",
+    "共同 Rest_1 按原标签定位，仅用于离线诊断。按时间顺序选择首个静息复现其 AUROC。未发现其进入主模型训练或推理。",
+    "末 3 点原始温差按人等权 AUROC 0.5713，共有分钟正减负中位数 +0.0827 度，15/24 人为正，双侧符号检验 p = 0.3075。"
+  ],
+  "next_actions": [
+    "R1-01 单独冻结同步播放、自评、窗口覆盖及排除规则。保留原结果并明确标为试次阶段任务。",
+    "R1-02 补充 HR 与皮温分母、静息长度、距试次间隔及运动负控，固定基线时距、采样数并报告覆盖率。",
+    "R1-03 新版逐层传播负控失败，按封存键复核全部表、被试统计量及置换键集合。将合成失败案例纳入回归测试。",
+    "R1-04 披露原始方向、逐折均差与系数、同折与跨折排序，预先冻结检验族与校正方法，禁止事后翻分。",
+    "R1-05 区分固定分数与完整重训，补报等时敏感性，将独立队列改为原五折内队列分层。效价推断需顺序平衡或随机的独立验证。",
+    "R1-06 在新版本封存原始有序序列、同步标注、构建器及外部评估工具，保持 v1 不变。",
+    "R1-07 预先规定 RR 缺口处理，报告相邻有效对结果及受影响窗数。",
+    "R1-08 修正 6 日与 8 对的单位，统一皮温舍入后再比较静息基线。"
+  ]
+}

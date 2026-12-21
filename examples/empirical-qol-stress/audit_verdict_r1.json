@@ -1,0 +1,79 @@
+{
+  "schema": "pulse-forge.audit-verdict.v1",
+  "tag": "AUDIT_QOL_R1",
+  "track": "empirical",
+  "round": 1,
+  "created_at_utc": "2026-12-21T10:20:24+00:00",
+  "light": "YELLOW",
+  "evidence_level": "L3",
+  "summary": "封印、独立重训及指定反例通过，未发现单记录主路径泄漏。控制有效率与时长后仍有阶段关联。L3 限于本队列固定流程下的阶段区分，顺序混杂和部分原始记录归属限制进一步解释。",
+  "seal_verified": true,
+  "blocking_issues": [
+    {
+      "id": "QOL-01",
+      "severity": "P1",
+      "title": "阶段与顺序完全重合",
+      "location": "raw_data/QoL_Stress/README.md:10,13,65 | build_qol_v2_dataset.py:233-242 | stage1_solver/EXPERIMENT_REPORT.md:5,116,193",
+      "repro_cmd": "python -B -X utf8 secondary/recheck.py",
+      "evidence": "每人先放松后任务，96/104 条前半波动更大。48 个完整配对的两项 STAI-S 相关 p 为 0.476746 和 0.230612。无法识别独立于顺序的应激效应。",
+      "status": "OPEN"
+    },
+    {
+      "id": "QOL-02",
+      "severity": "P1",
+      "title": "去重代表的跨模态归属待核实",
+      "location": "build_qol_v2_dataset.py:211-245,247-285",
+      "repro_cmd": "python -B -X utf8 provenance_check.py",
+      "evidence": "14 个重复 EDA 簇均对应不同 ECG 波形，6 簇跨设备号。保留了 7 个代表。整组剔除后 45 人主 AUROC 为 0.6519。",
+      "status": "OPEN"
+    },
+    {
+      "id": "QOL-03",
+      "severity": "P2",
+      "title": "同源探索和两台设备限制外推",
+      "location": "STAGE3_SCREENING.md:16-25 | stage1_solver/prompt_solver.md:28 | stage1_solver/EXPERIMENT_REPORT.md:75-97",
+      "repro_cmd": "python -B -X utf8 audit_core.py",
+      "evidence": "有前期同源探索且允许两个主候选。A 到 B 主模型 0.5992，五列混杂 0.6539，反向分别为 0.7067 和 0.5789。",
+      "status": "OPEN"
+    },
+    {
+      "id": "QOL-04",
+      "severity": "P2",
+      "title": "独立调用评估器时打乱证据可缺省",
+      "location": "sealed_oracle_v2/eval_oracle.py:22-23,112-115,195-211 | pulse-forge/scripts/eval_controls.py:318-335",
+      "repro_cmd": "python -B -X utf8 controls/test_controls.py",
+      "evidence": "缺省打乱或仅一次 0.5 仍退出 0。辅助脚本未在 v2 封印内。本轮已独立核对十次。",
+      "status": "OPEN"
+    },
+    {
+      "id": "QOL-05",
+      "severity": "P3",
+      "title": "真值浮点截断",
+      "location": "sealed_oracle_v2/eval_oracle.py:149-155",
+      "repro_cmd": "python -B -X utf8 controls/test_controls.py",
+      "evidence": "0.25 和 1.25 被转为整数，错误真值用例退出 0。",
+      "status": "OPEN"
+    },
+    {
+      "id": "QOL-06",
+      "severity": "P3",
+      "title": "筛查分母、切半定义和同分处理需统一",
+      "location": "STAGE3_SCREENING.md:8,16,31 | build_qol_v2_dataset.py:165-168,288-292 | stage1_solver/run_experiments.py:199-202 | stage1_solver/EXPERIMENT_REPORT.md:64-71,201-211",
+      "repro_cmd": "python -B -X utf8 audit_core.py",
+      "evidence": "全部 124 条有 15 个重复簇，120 条完整配对有 14 簇。v2 按箱切半为 96/104。五列混杂 0.6128，六列 0.6106。删年龄 Ridge 的数值同分敏感性见 provenance_check.json。",
+      "status": "OPEN"
+    }
+  ],
+  "verified_claims": [
+    "两项 v2 verify 前后退出 0，104 个完整原始 EDA 哈希及前缀各自唯一，无跨折重复。",
+    "主模型 AUROC 0.6568，Macro-F1 0.6627，PairWin 41/52。多模态 0.6775，均值 0.5152，离线配对 0.8240。",
+    "14 列保存置换分布各 2000 次，独立抽查 84 次重训吻合。主检验双侧 p=0.024988。全 1 打乱和恒定预测各退出 1。",
+    "主模型与五列混杂 OOF 概率 r=0.0313。质控两列 0.5987，加入波动后 0.7064，重训抽样增量区间 [0.0106,0.2384]。配对条件回归联合检验 p=0.000210，等权指数调整后 OR=3.64。"
+  ],
+  "next_actions": [
+    "将结论限定为阶段区分。预锁定模型和终点，在平衡顺序、等时对照的新队列分设备复核。",
+    "核对重复扫描归属，保留 45 人敏感性结果。",
+    "新版本封存外部依赖，强制十次可追溯打乱和严格二元真值，保留历史封印。",
+    "统一分母、切半、混杂列数、分折和同分处理说明。"
+  ]
+}
