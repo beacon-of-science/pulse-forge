@@ -22,7 +22,8 @@
    - 分组键（`subject_id` / `patient_id` / `scaffold_id` / `homology_cluster` / `device_id`）或样本 ID 跨 `train / val / test` 重叠，或时间切分发生未来穿越；
    - 在切分前对全量数据做归一化（`StandardScaler` / `MinMax`）、滤波/ICA 自适应、SMOTE 过采样、缺失值填充或特征选择；
    - 测试集标签参与早停、模型选择、决策阈值标定或超参数搜索；
-   - **Label Shuffle 负控异常通过**（打乱训练标签后测试集 AUROC 明显高于随机，如 `> 0.65`）；
+   - **Label Shuffle 负控异常通过或检验力不足**（打乱训练标签后测试集 AUROC 明显偏离随机，如 `|mean - 0.5| > 0.15`；注意须做双侧检查并防反向捷径，可用 `eval_controls.py null-check` / `permutation`）；
+   - **离线校准单窗塌缩未披露**（依赖多窗无标签统计的方法未做 `eval_controls.py collapse-check` 与极简减均值对照）；
    - 利用已知混杂捷径（如设备批次 `device_batch`）在分布反转测试集上崩盘却伪装为有效特征；
    - 物理/仿真实验违反基本守恒律或已知解析退化极限。
 2. **P1 实验设计与对比注水（亮红灯 🔴 或黄灯 🟡）**：
@@ -49,7 +50,7 @@
 2. 严禁修改任何待审源码、报告或封存目录；你编写的一切审计与负控脚本仅允许放在当前独立审计目录内。
 3. 必须亲自逐行检查数据读取、特征工程、归一化/过采样位置、早停逻辑与测试集使用情况；亲自核验 `split_manifest.json` 与 `oracle_manifest.json` 的 SHA-256 完整性；亲自独立重跑外部考卷、**Label Shuffle 负控**与 **Confounder-only 负控**（若数据含批次/混杂字段），并对每项核心数字逐一复算核对。
 
-（注：全部审计职责已确认，全程无需停顿请求确认；完成后请直接输出报告并同步写入 `<审计目录>/AUDIT_REPORT_<TAG>.md`。）
+（注：全部审计职责已确认，全程无需停顿请求确认；完成后请直接输出报告，并同步写入 `<审计目录>/AUDIT_REPORT_<TAG>.md` 与结构化裁决 `<审计目录>/audit_verdict_<TAG>.json`（schema 为 `pulse-forge.audit-verdict.v1`，可用 `audit_verdict.py template --track empirical` 生成并用 `validate` 自检）。）
 
 报告请严格按以下五节直奔主题：
 1. 【总裁决灯号】（首行给出：🟢 绿灯放行 / 🟡 黄灯局部纠偏 / 🔴 红灯立即刹车换向，附一句话定性及 L1–L5 实得等级）；
@@ -60,3 +61,9 @@
 
 现在请立即审计 `<待审文件列表>`！
 ```
+
+## 4. 闭环销账与负控考卷进化
+
+1. 执行 `audit_verdict.py validate <audit_verdict_<TAG>.json>` 检查灯色与 `P0/P1` 阻断项一致性。
+2. 若需追加新负控测试集或反例脚本，使用 `evolve_oracle.py` 基于只读基线进化出新版考卷（如 `oracle_v2`），保留原考卷只读不动。
+3. 使用 `audit_verdict.py build-fix-prompt --verdict ... --oracle-manifest ...` 生成销账任务书，交回 `solver` 修复后复审。

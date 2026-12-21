@@ -241,6 +241,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Cross-platform multi-role persistent Codex / GPT research orchestrator."
     )
     p.add_argument("--role", required=True, choices=("spark", "solver", "auditor"))
+    p.add_argument("--stance", default="", choices=("", "prover", "refuter", "proposer", "confounder-hunter"), help="Optional dialectic stance metadata.")
     p.add_argument("--tag", required=True, help="Run tag matching ^[A-Za-z0-9_-]+$")
     p.add_argument("--lab-root", default=os.getcwd(), help="Root directory of the research project.")
     p.add_argument("--work-dir", default="", help="Optional explicit working directory for this run.")
@@ -369,6 +370,7 @@ def main(argv: list[str] | None = None) -> int:
         "schema": "pulse-forge.session.v1",
         "tag": args.tag,
         "role": args.role,
+        "stance": args.stance or None,
         "state": "PENDING",
         "session_id": args.resume_session_id.strip() if is_resume else "",
         "resumed_from": args.resume_session_id.strip() if is_resume else None,

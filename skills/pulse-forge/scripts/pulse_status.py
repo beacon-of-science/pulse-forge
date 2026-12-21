@@ -6,8 +6,9 @@ Read-only status dashboard for a PulseForge lab directory.
 Zero third-party dependencies (Python 3.10+ stdlib only).
 Safely skips symlinks and Windows directory junctions (reparse points).
 Reports:
-  - All `logs/session_*.json` runs (role, tag, state, elapsed, tokens, exit code)
-  - All `manifests/*.json` seals (auto-dispatches `seal_oracle.py` vs `seal_split.py`)
+  - All `logs/session_*.json` runs (role, stance, tag, state, elapsed, tokens, exit code)
+  - All `manifests/*.json` seals (auto-dispatches `seal_oracle.py` vs `seal_split.py`, notes lineage)
+  - All `audit_verdict*.json` files (`pulse-forge.audit-verdict.v1` schema validation & light/level summary)
 """
 
 from __future__ import annotations
@@ -112,7 +113,40 @@ def verify_manifest_live(manifest_path: pathlib.Path, scripts_dir: pathlib.Path)
         "manifest": str(manifest_path),
         "schema": schema,
         "status": "PASS" if res.returncode == 0 else "FAIL",
+        "has_lineage": bool(data.get("lineage")),
+        "parent_manifest": data.get("lineage", {}).get("parent_manifest") if isinstance(data.get("lineage"), dict) else None,
         "detail": (res.stdout if res.returncode == 0 else res.stderr).strip(),
+    }
+
+
+def validate_verdict_live(verdict_path: pathlib.Path, scripts_dir: pathlib.Path) -> dict[str, Any]:
+    verifier = scripts_dir / "audit_verdict.py"
+    res = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", str(verifier), "validate", str(verdict_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    raw = (res.stdout if res.returncode == 0 else res.stderr).strip()
+    parsed: dict[str, Any] = {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        parsed = {"errors": [raw or "Failed to parse validator output."]}
+    return {
+        "verdict_file": str(verdict_path),
+        "valid": res.returncode == 0,
+        "status": "PASS" if res.returncode == 0 else "FAIL",
+        "tag": parsed.get("tag", verdict_path.stem),
+        "track": parsed.get("track", ""),
+        "round": parsed.get("round", 0),
+        "light": parsed.get("light", "?"),
+        "evidence_level": parsed.get("evidence_level", "?"),
+        "open_counts": parsed.get("open_counts", {}),
+        "open_p0_p1": parsed.get("open_p0_p1", 0),
+        "open_total": parsed.get("open_total", 0),
+        "errors": parsed.get("errors", []),
     }
 
 
@@ -132,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sessions: list[dict[str, Any]] = []
     manifests: list[dict[str, Any]] = []
+    verdicts: list[dict[str, Any]] = []
 
     for fp in all_files:
         if fp.parent.name == "logs" and fp.name.startswith("session_") and fp.suffix == ".json":
@@ -146,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
             sessions.append({
                 "tag": meta.get("tag", ""),
                 "role": meta.get("role", ""),
+                "stance": meta.get("stance"),
                 "state": meta.get("state", ""),
                 "session_id": meta.get("session_id", ""),
                 "exit_code": meta.get("exit_code"),
@@ -157,18 +193,31 @@ def main(argv: list[str] | None = None) -> int:
             })
         elif fp.parent.name == "manifests" and fp.suffix == ".json":
             manifests.append(verify_manifest_live(fp, scripts_dir))
+        elif fp.name.startswith("audit_verdict") and fp.suffix == ".json":
+            try:
+                vdata = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                verdicts.append(validate_verdict_live(fp, scripts_dir))
+                continue
+            if isinstance(vdata, dict) and vdata.get("schema") == "pulse-forge.audit-verdict.v1":
+                verdicts.append(validate_verdict_live(fp, scripts_dir))
 
     sessions.sort(key=lambda s: s.get("updated_at_utc", ""))
     manifests.sort(key=lambda m: m.get("manifest", ""))
+    verdicts.sort(key=lambda v: (v.get("round", 0), v.get("tag", "")))
 
     has_seal_fail = any(m["status"] == "FAIL" for m in manifests)
+    has_verdict_fail = any(not v["valid"] for v in verdicts)
     summary = {
         "lab_root": str(lab_root),
         "session_count": len(sessions),
         "manifest_count": len(manifests),
+        "verdict_count": len(verdicts),
         "seal_status": "FAIL" if has_seal_fail else "PASS",
+        "verdict_status": "FAIL" if has_verdict_fail else "PASS",
         "sessions": sessions,
         "manifests": manifests,
+        "verdicts": verdicts,
     }
 
     if args.json:
@@ -185,8 +234,9 @@ def main(argv: list[str] | None = None) -> int:
                 else "tokens=n/a"
             )
             el = f"{s['elapsed_sec']}s" if s.get("elapsed_sec") is not None else "n/a"
+            role_label = f"{s['role']}:{s['stance']}" if s.get("stance") else s["role"]
             print(
-                f"  - [{s['role']}] {s['tag']} | {s['state']} | exit={s['exit_code']} | "
+                f"  - [{role_label}] {s['tag']} | {s['state']} | exit={s['exit_code']} | "
                 f"elapsed={el} | {tok} | sid={s['session_id'] or '-'}"
             )
         print(f"Manifests ({len(manifests)}):")
@@ -194,9 +244,22 @@ def main(argv: list[str] | None = None) -> int:
             print("  (none)")
         for m in manifests:
             name = pathlib.Path(m["manifest"]).name
-            print(f"  - {name} ({m['schema']}): {m['status']}")
+            lin = " [evolved]" if m.get("has_lineage") else ""
+            print(f"  - {name} ({m['schema']}){lin}: {m['status']}")
+        print(f"Verdicts ({len(verdicts)}):")
+        if not verdicts:
+            print("  (none)")
+        for v in verdicts:
+            oc = v.get("open_counts", {})
+            p0 = oc.get("P0", 0)
+            p1 = oc.get("P1", 0)
+            tot = v.get("open_total", 0)
+            print(
+                f"  - r{v['round']} {v['tag']} | {v['light']} ({v['evidence_level']}) | "
+                f"open P0={p0} P1={p1} total={tot} | valid={v['valid']}"
+            )
 
-    return 1 if has_seal_fail else 0
+    return 1 if (has_seal_fail or has_verdict_fail) else 0
 
 
 if __name__ == "__main__":

@@ -11,6 +11,10 @@ param(
     [ValidateSet("spark", "solver", "auditor")]
     [string]$Role,
 
+    [Parameter(Mandatory = $false)]
+    [ValidateSet("", "prover", "refuter", "proposer", "confounder-hunter")]
+    [string]$Stance = "",
+
     [Parameter(Mandatory = $true)]
     [ValidatePattern("^[A-Za-z0-9_\-]+$")]
     [string]$Tag,
@@ -54,6 +58,12 @@ param(
 
     [Parameter(Mandatory = $false)]
     [switch]$AllowAiIdentity,
+
+    [Parameter(Mandatory = $false)]
+    [double]$MaxMinutes = 0,
+
+    [Parameter(Mandatory = $false)]
+    [int]$IdleTimeout = 0,
 
     [Parameter(Mandatory = $false)]
     [string]$PythonExe = "",
@@ -208,13 +218,24 @@ $sessionMetaPath = Join-Path $logDir "session_${Tag}.json"
 
 [System.IO.File]::WriteAllText($savedPromptPath, $PromptText, $utf8NoBom)
 
-# Helper: Verify Sealed Oracle Manifest (pre-flight & post-flight)
-$sealScript = Join-Path $PSScriptRoot "seal_oracle.py"
+# Helper: Verify Sealed Oracle or Split Manifest (pre-flight & post-flight)
+$sealOracleScript = Join-Path $PSScriptRoot "seal_oracle.py"
+$sealSplitScript  = Join-Path $PSScriptRoot "seal_split.py"
 function Invoke-SealVerify([string]$PhaseLabel) {
     if ([string]::IsNullOrWhiteSpace($SealedManifest)) { return }
     if (-not (Test-Path -LiteralPath $SealedManifest -PathType Leaf)) {
         Write-Error "[$PhaseLabel] SealedManifest not found: $SealedManifest"
         exit 3
+    }
+    $resolvedManifest = (Resolve-Path -LiteralPath $SealedManifest).Path
+    $sealScript = $sealOracleScript
+    try {
+        $manifestObj = [System.IO.File]::ReadAllText($resolvedManifest, $utf8NoBom) | ConvertFrom-Json
+        if ($manifestObj.schema -eq "pulse-forge.split-seal.v1") {
+            $sealScript = $sealSplitScript
+        }
+    } catch {
+        $sealScript = $sealOracleScript
     }
     $pyCmd = $PythonExe
     if ([string]::IsNullOrWhiteSpace($pyCmd) -or -not (Test-Path -LiteralPath $pyCmd -PathType Leaf)) {
@@ -225,11 +246,11 @@ function Invoke-SealVerify([string]$PhaseLabel) {
         } elseif ($allPy.Count -gt 0) {
             $pyCmd = $allPy[0].Source
         } else {
-            Write-Error "[$PhaseLabel] Python executable not found for seal_oracle.py verification."
+            Write-Error "[$PhaseLabel] Python executable not found for seal verification."
             exit 3
         }
     }
-    $verArgs = @("-B", "-X", "utf8", $sealScript, "verify", "--manifest", (Resolve-Path -LiteralPath $SealedManifest).Path)
+    $verArgs = @("-B", "-X", "utf8", $sealScript, "verify", "--manifest", $resolvedManifest)
     if (-not [string]::IsNullOrWhiteSpace($SealedTarget)) {
         $verArgs += (Resolve-Path -LiteralPath $SealedTarget).Path
     }
@@ -319,7 +340,7 @@ $parts.Add("-")
 $coreCmd = ($parts -join " ")
 $cmdArgLine = "/d /s /c ${q}${coreCmd} < ${q}${savedPromptPath}${q} 2> ${q}${stderrPath}${q}${q}"
 
-function Write-SessionMeta([string]$Sid, [int]$ProcId, [string]$State, [Nullable[int]]$ExitCodeVal) {
+function Write-SessionMeta([string]$Sid, [int]$ProcId, [string]$State, [Nullable[int]]$ExitCodeVal, $ElapsedSec = $null) {
     $metaModel = if ([string]::IsNullOrWhiteSpace($Model)) { "<config.toml default>" } else { $Model }
     $metaEffort = if ([string]::IsNullOrWhiteSpace($ReasoningEffort)) { "<config.toml default>" } else { $ReasoningEffort }
     $metaSandbox = if ($BypassSandbox) {
@@ -339,6 +360,7 @@ function Write-SessionMeta([string]$Sid, [int]$ProcId, [string]$State, [Nullable
         schema                  = "pulse-forge.session.v1"
         tag                     = $Tag
         role                    = $Role
+        stance                  = if ([string]::IsNullOrWhiteSpace($Stance)) { $null } else { $Stance }
         state                   = $State
         session_id              = $Sid
         resumed_from            = if ($isResume) { $ResumeSessionId } else { $null }
@@ -355,6 +377,9 @@ function Write-SessionMeta([string]$Sid, [int]$ProcId, [string]$State, [Nullable
         stream_jsonl            = $streamPath
         final_markdown          = $finalPath
         stderr_log              = $stderrPath
+        max_minutes             = if ($MaxMinutes -gt 0) { $MaxMinutes } else { $null }
+        idle_timeout_sec        = if ($IdleTimeout -gt 0) { $IdleTimeout } else { $null }
+        elapsed_sec             = $ElapsedSec
         pid                     = $ProcId
         updated_at_utc          = (Get-Date).ToUniversalTime().ToString("o")
         exit_code               = $ExitCodeVal
@@ -393,10 +418,22 @@ Write-Output ("PULSEFORGE_" + $Role.ToUpperInvariant() + "_" + $Tag + "_PID=" + 
 Write-Output ("PULSEFORGE_WORKDIR=" + $resolvedWorkDir)
 
 $exitCode = 1
+$timeoutReason = $null
+$maxSec = if ($MaxMinutes -gt 0) { $MaxMinutes * 60.0 } else { 0.0 }
+$idleSec = if ($IdleTimeout -gt 0) { [double]$IdleTimeout } else { 0.0 }
+$swWatch = [System.Diagnostics.Stopwatch]::StartNew()
+$lastActivitySec = 0.0
+
 try {
-    while (-not $proc.StandardOutput.EndOfStream) {
-        $line = $proc.StandardOutput.ReadLine()
-        if ($null -ne $line) {
+    $readTask = $proc.StandardOutput.ReadLineAsync()
+    while ($true) {
+        $completed = $readTask.Wait(250)
+        if ($completed) {
+            $line = $readTask.Result
+            if ($null -eq $line) {
+                break
+            }
+            $lastActivitySec = $swWatch.Elapsed.TotalSeconds
             $sw.WriteLine($line)
             if ($line -match '"thread\.started"' -and $line -match '"thread_id"\s*:\s*"([^"]+)"') {
                 $detectedSid = $Matches[1]
@@ -406,17 +443,47 @@ try {
             if ($line -match '"turn\.started"' -or $line -match '"turn\.completed"') {
                 Write-Output $line
             }
+            $readTask = $proc.StandardOutput.ReadLineAsync()
+        } else {
+            $elapsedNow = $swWatch.Elapsed.TotalSeconds
+            if ($maxSec -gt 0 -and $elapsedNow -ge $maxSec) {
+                $timeoutReason = "TIMEOUT"
+            } elseif ($idleSec -gt 0 -and ($elapsedNow - $lastActivitySec) -ge $idleSec) {
+                $timeoutReason = "IDLE_TIMEOUT"
+            }
+            if ($null -ne $timeoutReason) {
+                try {
+                    & taskkill.exe /T /F /PID $proc.Id 2>$null | Out-Null
+                } catch {
+                    try {
+                        $proc.Kill()
+                    } catch {
+                    }
+                }
+                break
+            }
         }
     }
-    $proc.WaitForExit()
-    $exitCode = $proc.ExitCode
+    if ($null -eq $timeoutReason) {
+        $proc.WaitForExit()
+        $exitCode = $proc.ExitCode
+    } else {
+        $exitCode = 124
+    }
 }
 finally {
+    $swWatch.Stop()
     $sw.Dispose()
     $fs.Dispose()
 }
 
-Write-SessionMeta -Sid $detectedSid -ProcId $proc.Id -State $(if ($exitCode -eq 0) { "COMPLETED" } else { "FAILED" }) -ExitCodeVal $exitCode
+$elapsedFinal = [Math]::Round($swWatch.Elapsed.TotalSeconds, 2)
+if ($null -ne $timeoutReason) {
+    [Console]::Error.WriteLine("[BLOCKED: $timeoutReason] Process terminated after ${elapsedFinal}s.")
+    Write-SessionMeta -Sid $detectedSid -ProcId $proc.Id -State $timeoutReason -ExitCodeVal 124 -ElapsedSec $elapsedFinal
+} else {
+    Write-SessionMeta -Sid $detectedSid -ProcId $proc.Id -State $(if ($exitCode -eq 0) { "COMPLETED" } else { "FAILED" }) -ExitCodeVal $exitCode -ElapsedSec $elapsedFinal
+}
 
 # Post-flight integrity verification on sealed oracle!
 Invoke-SealVerify -PhaseLabel "POSTFLIGHT"

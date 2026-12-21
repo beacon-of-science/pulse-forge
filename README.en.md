@@ -40,7 +40,7 @@ flowchart LR
 
 ## Sample runs
 
-### 1. Formal track: exact independence number of circulant graphs `C_n(1, d)`
+### 1. Formal track: exact independence number of circulant graphs `C_n(1, d)` (see [`examples/formal-circulant/`](./examples/formal-circulant/))
 
 The workflow was run end-to-end on computing `α(C_n(1, d))` (`n ≥ 4`, `2 ≤ d ≤ floor(n/2)`):
 
@@ -169,7 +169,9 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
 
 ## Implementation notes
 
-- Orchestration and sealing scripts use only the Python standard library on Windows, macOS, and Linux. On Windows, `codex.cmd` is bypassed by running `node.exe` and `codex.js` directly to avoid `cmd.exe` quoting issues.
+- Orchestration and sealing scripts use only the Python standard library on Windows, macOS, and Linux. On Windows, `codex.cmd` is bypassed by running `node.exe` and `codex.js` directly to avoid `cmd.exe` quoting issues; `invoke_research_codex.ps1` matches Python parity for `-Stance`, `-MaxMinutes`, `-IdleTimeout`, and `split-seal.v1` dispatch.
+- `seal_split.py` validates both single `train/val/test` tables and multi-fold CV tables (`--fold-col` for GroupKFold/LOSO and `--ordered-folds` for chronological folds); `eval_controls.py` provides two-sided permutation tests, two-sided Label-Shuffle checks, and prediction-collapse detection.
+- `v1.2` closes the dialectic loop: `dialectic_spark.py` launches parallel opposing clean-room sparks, `audit_verdict.py` validates `audit_verdict_<TAG>.json` consistency and builds severity-sorted fix prompts, and `evolve_oracle.py` appends confirmed counterexamples into a new read-only oracle with `lineage` metadata.
 - The orchestrator probes `codex exec --help` to choose approval flags (`--approve-for-me` or legacy fallback) and leaves model and reasoning settings to `~/.codex/config.toml` unless explicitly overridden.
 - Reference docs use abstract subagent tiers (`inherit` / `pro` and `flash`) instead of hardcoded model version names.
 - Runs sandboxed by default (`--bypass-sandbox` is opt-in) and writes JSONL logs with exact `thread_id` metadata per run. Pass `--allow-ai-identity` to disable the default identity-shield prompt check when researching AI/agent systems.
@@ -180,7 +182,9 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
 pulse-forge/
 ├── plugin.json
 ├── ROADMAP.md
-├── examples/empirical-biosignal/
+├── examples/
+│   ├── formal-circulant/
+│   └── empirical-biosignal/
 ├── skills/pulse-forge/
 │   ├── SKILL.md
 │   ├── references/
@@ -188,6 +192,10 @@ pulse-forge/
 │       ├── init_lab.py
 │       ├── seal_oracle.py
 │       ├── seal_split.py
+│       ├── eval_controls.py
+│       ├── audit_verdict.py
+│       ├── evolve_oracle.py
+│       ├── dialectic_spark.py
 │       ├── pulse_status.py
 │       ├── invoke_research_codex.py
 │       └── invoke_research_codex.ps1
