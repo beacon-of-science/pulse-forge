@@ -48,7 +48,7 @@
 【铁律前提】
 1. 项目内的 `EXPERIMENT_REPORT.md`、`STAGE3_SCREENING.md` 与 `logs/*.txt` 均只是待审自述，绝不等于事实。
 2. 严禁修改任何待审源码、报告或封存目录；你编写的一切审计与负控脚本仅允许放在当前独立审计目录内。
-3. 必须亲自逐行检查数据读取、特征工程、归一化/过采样位置、早停逻辑与测试集使用情况；亲自核验 `split_manifest.json` 与 `oracle_manifest.json` 的 SHA-256 完整性；亲自独立重跑外部考卷、**Label Shuffle 负控**与 **Confounder-only 负控**（若数据含批次/混杂字段），并对每项核心数字逐一复算核对。
+3. 必须亲自逐行检查数据读取、特征工程、归一化/过采样位置、早停逻辑与测试集使用情况；亲自核验 `split_manifest.json`、`oracle_manifest.json` 的 SHA-256、`root_hash` 与防回溯回执链（若提供 `--anchor-file`）完整性；亲自独立重跑外部考卷、**Label Shuffle 负控**与 **Confounder-only 负控**（若数据含批次/混杂字段），并对每项核心数字逐一复算核对。
 
 （注：全部审计职责已确认，全程无需停顿请求确认；完成后请直接输出报告，并同步写入 `<审计目录>/AUDIT_REPORT_<TAG>.md` 与结构化裁决 `<审计目录>/audit_verdict_<TAG>.json`（schema 为 `pulse-forge.audit-verdict.v1`，可用 `audit_verdict.py template --track empirical` 生成并用 `validate` 自检）。）
 
@@ -64,6 +64,6 @@
 
 ## 4. 闭环销账与负控考卷进化
 
-1. 执行 `audit_verdict.py validate <audit_verdict_<TAG>.json>` 检查灯色与 `P0/P1` 阻断项一致性。
-2. 若需追加新负控测试集或反例脚本，使用 `evolve_oracle.py` 基于只读基线进化出新版考卷（如 `oracle_v2`），保留原考卷只读不动。
+1. 执行 `audit_verdict.py validate <audit_verdict_<TAG>.json>` 检查灯色与 `P0/P1` 阻断项（以及可选 `anchor_verified` 字段）一致性。
+2. 若需追加新负控测试集或反例脚本，使用 `evolve_oracle.py` 基于只读基线进化出新版考卷（如 `oracle_v2`，可用 `--prev-anchor` 串联回执），保留原考卷只读不动。
 3. 使用 `audit_verdict.py build-fix-prompt --verdict ... --oracle-manifest ...` 生成销账任务书，交回 `solver` 修复后复审。

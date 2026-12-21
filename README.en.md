@@ -7,7 +7,7 @@
 
 [简体中文](./README.md) | English
 
-A dual-track research workflow for Antigravity and local OpenAI Codex CLI, built for two kinds of work:
+A dual-track research workflow for Antigravity supporting OpenAI Codex CLI, Gemini CLI, OpenAI-compatible HTTP endpoints, and custom local CLIs, built for two kinds of work:
 
 - **Math, algorithms, and formal verification (`formal`)**: proving theorems, designing faster algorithms, and writing Lean 4 checks.
 - **Empirical and ML research (`empirical`)**: biomedical signals (EEG/ECG/EDA/imaging), chemistry and materials, bioinformatics, time-series forecasting, and general modeling studies.
@@ -190,9 +190,11 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
 ## How it's built
 
 - **Zero third-party dependencies**: All orchestration and verification scripts use only the Python standard library on Windows, macOS, and Linux, plus an equivalent PowerShell runner.
+- **Cross-model review without vendor lock-in**: `invoke_research.py` supports `codex`, `gemini`, `openai-compat` (DeepSeek, Qwen, Ollama, vLLM, etc., reading API keys strictly from env vars without logging them), and `custom-cmd`. Dual clean-room sparks can pit different models against each other.
+- **Lean 4 compiler hard gate**: `verify_lean.py` strips comments, strings, and prime identifiers cleanly, statically catches `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`, and friends, and supports cold builds plus `#print axioms` allowlist checks.
+- **Anti-backdating anchor receipts**: Sealed manifests carry a deterministic top-level `root_hash`, optionally pinned to the current Git commit (`--anchor-git` / `--require-clean-git`) with chained read-only receipts (`--anchor-file` / `--prev-anchor`).
 - **Built-in anti-leakage and negative controls**: Multi-fold group and chronological split checks (`seal_split.py`), plus trial-block permutation tests, spread-guarded label-shuffle checks, and constant-prediction collapse checks (`eval_controls.py`).
 - **Closed review loop**: Parallel opposing brainstorm sessions (`dialectic_spark.py`), validated verdict JSONs with auto-generated fix briefs (`audit_verdict.py`), and monotonic oracle updates that keep older benchmarks untouched (`evolve_oracle.py`).
-- **Not locked to a single model**: Uses your local `~/.codex/config.toml` by default, detects Codex CLI flags automatically, enforces timeouts, and logs every run.
 - **Sandboxed by default**: Cross-directory access is opt-in, and the default human-voice prompt check can be turned off when researching AI/agent behavior directly.
 
 ## Layout and tests
@@ -209,14 +211,18 @@ pulse-forge/
 │   ├── SKILL.md
 │   ├── references/
 │   └── scripts/
+│       ├── _anchor.py
+│       ├── _backends.py
 │       ├── init_lab.py
 │       ├── seal_oracle.py
 │       ├── seal_split.py
 │       ├── eval_controls.py
+│       ├── verify_lean.py
 │       ├── audit_verdict.py
 │       ├── evolve_oracle.py
 │       ├── dialectic_spark.py
 │       ├── pulse_status.py
+│       ├── invoke_research.py
 │       ├── invoke_research_codex.py
 │       └── invoke_research_codex.ps1
 ├── tests/test_smoke.py

@@ -6,9 +6,10 @@ Read-only status dashboard for a PulseForge lab directory.
 Zero third-party dependencies (Python 3.10+ stdlib only).
 Safely skips symlinks and Windows directory junctions (reparse points).
 Reports:
-  - All `logs/session_*.json` runs (role, stance, tag, state, elapsed, tokens, exit code)
-  - All `manifests/*.json` seals (auto-dispatches `seal_oracle.py` vs `seal_split.py`, notes lineage)
+  - All `logs/session_*.json` runs (backend, role, stance, tag, model, state, elapsed, tokens, exit code)
+  - All `manifests/*.json` seals (auto-dispatches `seal_oracle.py` vs `seal_split.py`, checks root_hash, lineage & anchor receipts)
   - All `audit_verdict*.json` files (`pulse-forge.audit-verdict.v1` schema validation & light/level summary)
+  - Optional `lean_verify*.json` files (`pulse-forge.lean-verify.v1` compiler gate summaries)
 """
 
 from __future__ import annotations
@@ -88,13 +89,36 @@ def extract_token_usage(stream_path: pathlib.Path) -> dict[str, int] | None:
     return last_usage
 
 
-def verify_manifest_live(manifest_path: pathlib.Path, scripts_dir: pathlib.Path) -> dict[str, Any]:
+def _index_anchor_receipts(all_files: list[pathlib.Path]) -> dict[str, pathlib.Path]:
+    by_manifest_path: dict[str, pathlib.Path] = {}
+    for fp in all_files:
+        if fp.parent.name != "manifests" or fp.suffix != ".json":
+            continue
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(obj, dict) and obj.get("schema") == "pulse-forge.anchor-receipt.v1":
+            mp = obj.get("manifest_path")
+            if isinstance(mp, str) and mp.strip():
+                by_manifest_path[str(pathlib.Path(mp).resolve())] = fp.resolve()
+                by_manifest_path.setdefault(pathlib.Path(mp).name, fp.resolve())
+    return by_manifest_path
+
+
+def verify_manifest_live(
+    manifest_path: pathlib.Path,
+    scripts_dir: pathlib.Path,
+    anchor_index: dict[str, pathlib.Path],
+) -> dict[str, Any]:
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         return {"manifest": str(manifest_path), "schema": "unknown", "status": "FAIL", "error": str(exc)}
 
     schema = str(data.get("schema", ""))
+    if schema == "pulse-forge.anchor-receipt.v1":
+        return {"manifest": str(manifest_path), "schema": schema, "status": "SKIP"}
     if schema == "pulse-forge.split-seal.v1":
         verifier = scripts_dir / "seal_split.py"
     elif schema == "pulse-forge.oracle-seal.v1":
@@ -102,20 +126,37 @@ def verify_manifest_live(manifest_path: pathlib.Path, scripts_dir: pathlib.Path)
     else:
         return {"manifest": str(manifest_path), "schema": schema or "unknown", "status": "SKIP"}
 
+    resolved_m = str(manifest_path.resolve())
+    anchor_path = anchor_index.get(resolved_m) or anchor_index.get(manifest_path.name)
+    cmd = [sys.executable, "-B", "-X", "utf8", str(verifier), "verify", "--manifest", resolved_m]
+    if anchor_path is not None:
+        cmd.extend(["--anchor-file", str(anchor_path)])
+
     res = subprocess.run(
-        [sys.executable, "-B", "-X", "utf8", str(verifier), "verify", "--manifest", str(manifest_path)],
+        cmd,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
     )
+    raw = (res.stdout if res.returncode == 0 else res.stderr).strip()
+    anchor_verified: bool | None = None
+    try:
+        parsed_ver = json.loads(raw)
+        if isinstance(parsed_ver, dict):
+            anchor_verified = parsed_ver.get("anchor_verified")
+    except json.JSONDecodeError:
+        pass
     return {
         "manifest": str(manifest_path),
         "schema": schema,
         "status": "PASS" if res.returncode == 0 else "FAIL",
+        "root_hash": data.get("root_hash"),
+        "anchor_file": str(anchor_path) if anchor_path else None,
+        "anchor_verified": anchor_verified,
         "has_lineage": bool(data.get("lineage")),
         "parent_manifest": data.get("lineage", {}).get("parent_manifest") if isinstance(data.get("lineage"), dict) else None,
-        "detail": (res.stdout if res.returncode == 0 else res.stderr).strip(),
+        "detail": raw,
     }
 
 
@@ -167,6 +208,8 @@ def main(argv: list[str] | None = None) -> int:
     sessions: list[dict[str, Any]] = []
     manifests: list[dict[str, Any]] = []
     verdicts: list[dict[str, Any]] = []
+    lean_checks: list[dict[str, Any]] = []
+    anchor_index = _index_anchor_receipts(all_files)
 
     for fp in all_files:
         if fp.parent.name == "logs" and fp.name.startswith("session_") and fp.suffix == ".json":
@@ -180,6 +223,8 @@ def main(argv: list[str] | None = None) -> int:
             usage = extract_token_usage(stream_p) if meta.get("stream_jsonl") else None
             sessions.append({
                 "tag": meta.get("tag", ""),
+                "backend": meta.get("backend", "codex"),
+                "model": meta.get("model", ""),
                 "role": meta.get("role", ""),
                 "stance": meta.get("stance"),
                 "state": meta.get("state", ""),
@@ -192,7 +237,9 @@ def main(argv: list[str] | None = None) -> int:
                 "updated_at_utc": meta.get("updated_at_utc", ""),
             })
         elif fp.parent.name == "manifests" and fp.suffix == ".json":
-            manifests.append(verify_manifest_live(fp, scripts_dir))
+            m_res = verify_manifest_live(fp, scripts_dir, anchor_index)
+            if m_res.get("schema") != "pulse-forge.anchor-receipt.v1":
+                manifests.append(m_res)
         elif fp.name.startswith("audit_verdict") and fp.suffix == ".json":
             try:
                 vdata = json.loads(fp.read_text(encoding="utf-8"))
@@ -201,23 +248,44 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             if isinstance(vdata, dict) and vdata.get("schema") == "pulse-forge.audit-verdict.v1":
                 verdicts.append(validate_verdict_live(fp, scripts_dir))
+        elif fp.name.startswith("lean_verify") and fp.suffix == ".json":
+            try:
+                ldata = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                lean_checks.append({"file": str(fp), "status": "FAIL", "error": "invalid json"})
+                continue
+            if isinstance(ldata, dict) and ldata.get("schema") == "pulse-forge.lean-verify.v1":
+                lean_checks.append({
+                    "file": str(fp),
+                    "target": ldata.get("target", ""),
+                    "mode": ldata.get("mode", ""),
+                    "status": ldata.get("status", "FAIL"),
+                    "compiler_checked": bool(ldata.get("compiler_checked", False)),
+                    "violation_count": len(ldata.get("static_violations", []) or []),
+                    "forbidden_count": len(ldata.get("forbidden_axioms", []) or []),
+                })
 
     sessions.sort(key=lambda s: s.get("updated_at_utc", ""))
     manifests.sort(key=lambda m: m.get("manifest", ""))
     verdicts.sort(key=lambda v: (v.get("round", 0), v.get("tag", "")))
+    lean_checks.sort(key=lambda lc: lc.get("file", ""))
 
     has_seal_fail = any(m["status"] == "FAIL" for m in manifests)
     has_verdict_fail = any(not v["valid"] for v in verdicts)
+    has_lean_fail = any(lc["status"] != "PASS" for lc in lean_checks)
     summary = {
         "lab_root": str(lab_root),
         "session_count": len(sessions),
         "manifest_count": len(manifests),
         "verdict_count": len(verdicts),
+        "lean_check_count": len(lean_checks),
         "seal_status": "FAIL" if has_seal_fail else "PASS",
         "verdict_status": "FAIL" if has_verdict_fail else "PASS",
+        "lean_status": "FAIL" if has_lean_fail else ("PASS" if lean_checks else "NONE"),
         "sessions": sessions,
         "manifests": manifests,
         "verdicts": verdicts,
+        "lean_checks": lean_checks,
     }
 
     if args.json:
@@ -235,8 +303,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             el = f"{s['elapsed_sec']}s" if s.get("elapsed_sec") is not None else "n/a"
             role_label = f"{s['role']}:{s['stance']}" if s.get("stance") else s["role"]
+            backend_label = s.get("backend") or "codex"
             print(
-                f"  - [{role_label}] {s['tag']} | {s['state']} | exit={s['exit_code']} | "
+                f"  - [{role_label} | {backend_label}] {s['tag']} | {s['state']} | exit={s['exit_code']} | "
                 f"elapsed={el} | {tok} | sid={s['session_id'] or '-'}"
             )
         print(f"Manifests ({len(manifests)}):")
@@ -245,7 +314,11 @@ def main(argv: list[str] | None = None) -> int:
         for m in manifests:
             name = pathlib.Path(m["manifest"]).name
             lin = " [evolved]" if m.get("has_lineage") else ""
-            print(f"  - {name} ({m['schema']}){lin}: {m['status']}")
+            rh = f" [root={m['root_hash'][:12]}]" if isinstance(m.get("root_hash"), str) and m.get("root_hash") else ""
+            anc = ""
+            if m.get("anchor_file"):
+                anc = " [anchored]" if m.get("anchor_verified") else " [ANCHOR_FAIL]"
+            print(f"  - {name} ({m['schema']}){lin}{rh}{anc}: {m['status']}")
         print(f"Verdicts ({len(verdicts)}):")
         if not verdicts:
             print("  (none)")
@@ -258,8 +331,16 @@ def main(argv: list[str] | None = None) -> int:
                 f"  - r{v['round']} {v['tag']} | {v['light']} ({v['evidence_level']}) | "
                 f"open P0={p0} P1={p1} total={tot} | valid={v['valid']}"
             )
+        if lean_checks:
+            print(f"Lean Checks ({len(lean_checks)}):")
+            for lc in lean_checks:
+                print(
+                    f"  - {pathlib.Path(lc['file']).name} ({lc.get('mode', '')}) | "
+                    f"compiler={lc.get('compiler_checked')} | violations={lc.get('violation_count')} | "
+                    f"forbidden={lc.get('forbidden_count')} | {lc.get('status')}"
+                )
 
-    return 1 if (has_seal_fail or has_verdict_fail) else 0
+    return 1 if (has_seal_fail or has_verdict_fail or has_lean_fail) else 0
 
 
 if __name__ == "__main__":

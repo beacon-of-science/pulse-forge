@@ -37,8 +37,10 @@
 - [x] **`eval_controls.py permutation --block-col`**：支持被试内整段（trial-block）标签互换置换，保留段内相关性并返回 `perm_granularity: "group_block"`。
 - [x] **`eval_controls.py null-check --max-single-dev / --max-std`**：拦截 `[0.0, 1.0, 0.0, 1.0, 0.5]` 等均值居中但极端震荡的假阴性负控。
 
-## v2.0 — 异构跨模型互审与生态扩展
+## v2.0 — 异构跨模型互审、Lean 4 硬闸门与防回溯锚点（已完成）
 
-- [ ] **极薄后端适配器层**：保持零第三方依赖，支持 Codex CLI、Claude Code CLI、Gemini CLI 异构互审。
-- [ ] **理论轨编译器硬闸门**：新增 `verify_lean.py`（冷构建 + `#print axioms` + 违禁关键字静态拦截）。
-- [ ] **微内核 + 扩展姐妹包**：远期非科研领域（深度写作、长篇叙事等）以独立姐妹插件复用微内核，保持科研主仓纯净。
+- [x] **极薄多后端适配器层（`scripts/_backends.py` + `scripts/invoke_research.py`）**：保持零第三方依赖，支持 `Codex CLI`、`Gemini CLI`、`OpenAI-compatible HTTP`（兼容 DeepSeek/Qwen/Ollama/vLLM 等）与 `Custom CLI` 异构互审；`dialectic_spark.py` 支持 `--pro-backend` / `--anti-backend` 正反不同模型对撞，并完整保留 `invoke_research_codex.py/.ps1` 向后兼容。
+- [x] **理论轨编译器硬闸门（`scripts/verify_lean.py`）**：支持嵌套注释/字符串/撇号安全的 7 类违禁结构静态扫描、可选 `--cold-build` 冷构建与 `#print axioms` 白名单公理校验，输出 `pulse-forge.lean-verify.v1` 报告并联动 `pulse_status.py` 与 `audit_verdict.py`。
+- [x] **防回溯完整性锚点（`scripts/_anchor.py`）**：`seal_oracle.py`、`seal_split.py` 与 `evolve_oracle.py` 统一计算确定性顶层 `root_hash`，支持 Git HEAD 绑定（`--anchor-git` / `--require-clean-git`）及只读链式回执（`--anchor-file` / `--prev-anchor`），并在调度前后与状态面板自动核验。
+
+> 说明：非科研场景（如长篇写作、内容创作等）不并入本科研主仓，建议作为独立 workflow 另行维护，保持科研引擎简洁纯粹。

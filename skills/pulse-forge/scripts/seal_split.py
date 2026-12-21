@@ -31,6 +31,12 @@ import stat
 import sys
 from typing import Any
 
+_SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import _anchor  # noqa: E402
+
 SCHEMA_VERSION = "pulse-forge.split-seal.v1"
 
 
@@ -634,30 +640,90 @@ def cmd_seal(args: argparse.Namespace) -> int:
     if args.set_readonly:
         set_file_readonly(target)
 
-    manifest = {
+    config: dict[str, Any] = {
+        "split_col": args.split_col,
+        "fold_col": args.fold_col,
+        "ordered_folds": bool(args.ordered_folds),
+        "id_col": args.id_col,
+        "group_col": args.group_col,
+        "time_col": args.time_col,
+        "label_col": args.label_col,
+        "train_name": args.train_name,
+        "val_name": args.val_name,
+        "test_name": args.test_name,
+    }
+    file_bytes = target.stat().st_size
+    file_sha = sha256_file(target)
+    root_hash = _anchor.compute_split_root_hash(file_sha, file_bytes, config)
+
+    want_git = bool(args.anchor_git or args.require_clean_git)
+    git_anchor: dict[str, Any] | None = None
+    if want_git:
+        git_anchor = _anchor.collect_git_anchor(target)
+        if not git_anchor.get("available"):
+            print(
+                json.dumps(
+                    {
+                        "status": "FAIL",
+                        "error": "GIT_ANCHOR_UNAVAILABLE",
+                        "detail": git_anchor.get("reason", "git unavailable"),
+                    },
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 1
+        if args.require_clean_git and git_anchor.get("is_dirty"):
+            print(
+                json.dumps(
+                    {
+                        "status": "FAIL",
+                        "error": "GIT_WORKTREE_DIRTY",
+                        "dirty_count": git_anchor.get("dirty_count", 0),
+                    },
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 1
+    elif args.anchor_file:
+        git_anchor = _anchor.collect_git_anchor(target)
+
+    manifest: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
         "sealed_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "target_file": str(target),
-        "bytes": target.stat().st_size,
-        "sha256": sha256_file(target),
+        "root_hash": root_hash,
+        "bytes": file_bytes,
+        "sha256": file_sha,
         "readonly_applied": bool(args.set_readonly),
         "seed": args.seed,
-        "config": {
-            "split_col": args.split_col,
-            "fold_col": args.fold_col,
-            "ordered_folds": bool(args.ordered_folds),
-            "id_col": args.id_col,
-            "group_col": args.group_col,
-            "time_col": args.time_col,
-            "label_col": args.label_col,
-            "train_name": args.train_name,
-            "val_name": args.val_name,
-            "test_name": args.test_name,
-        },
+        "config": config,
         **stats,
     }
+    if git_anchor is not None:
+        manifest["git_anchor"] = git_anchor
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    anchor_file_out: str | None = None
+    if args.anchor_file:
+        prev_p = pathlib.Path(args.prev_anchor) if args.prev_anchor else None
+        try:
+            _anchor.write_anchor_receipt(
+                receipt_path=pathlib.Path(args.anchor_file),
+                manifest_path=out_path,
+                manifest_schema=SCHEMA_VERSION,
+                root_hash=root_hash,
+                git_anchor=git_anchor,
+                prev_anchor=prev_p,
+                readonly=True,
+            )
+        except (OSError, FileNotFoundError) as exc:
+            print(json.dumps({"status": "FAIL", "error": f"ANCHOR_WRITE_FAILED: {exc}"}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        anchor_file_out = str(pathlib.Path(args.anchor_file).resolve())
 
     summary: dict[str, Any] = {
         "status": "SEALED",
@@ -665,11 +731,16 @@ def cmd_seal(args: argparse.Namespace) -> int:
         "cv_mode": manifest.get("cv_mode", "single_split"),
         "target_file": str(target),
         "manifest": str(out_path),
+        "root_hash": root_hash,
         "row_count": manifest["row_count"],
         "split_counts": manifest.get("split_counts", {}),
         "group_counts": manifest.get("group_counts", {}),
         "readonly_applied": manifest["readonly_applied"],
     }
+    if git_anchor is not None:
+        summary["git_anchor"] = git_anchor
+    if anchor_file_out is not None:
+        summary["anchor_file"] = anchor_file_out
     if manifest.get("cv_mode") != "single_split":
         summary["fold_count"] = manifest.get("fold_count", 0)
         summary["fold_counts"] = manifest.get("fold_counts", {})
@@ -706,6 +777,22 @@ def cmd_verify(args: argparse.Namespace) -> int:
         )
 
     cfg = manifest.get("config", {})
+    computed_root_hash = _anchor.compute_split_root_hash(actual_sha, actual_bytes, cfg)
+    manifest_root_hash = manifest.get("root_hash")
+    if manifest_root_hash is not None and manifest_root_hash != computed_root_hash:
+        errors.append(f"ROOT_HASH_MISMATCH: expected={manifest_root_hash} actual={computed_root_hash}")
+
+    anchor_errors: list[str] = []
+    anchor_verified: bool | None = None
+    if args.anchor_file:
+        anchor_errors, _ = _anchor.verify_anchor_receipt(
+            receipt_path=pathlib.Path(args.anchor_file),
+            manifest_path=manifest_path,
+            expected_root_hash=computed_root_hash,
+        )
+        anchor_verified = len(anchor_errors) == 0
+        errors.extend(anchor_errors)
+
     rows, columns = load_records(target)
     leak_errors, _ = dispatch_validate(
         rows=rows,
@@ -730,8 +817,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "cv_mode": manifest.get("cv_mode", "single_split"),
         "target_file": str(target),
         "manifest": str(manifest_path),
+        "root_hash": computed_root_hash,
         "bytes": actual_bytes,
         "sha256": actual_sha,
+        "anchor_verified": anchor_verified,
+        "anchor_errors": anchor_errors,
         "errors": errors,
     }
     print(json.dumps(report, ensure_ascii=False), file=(sys.stdout if ok else sys.stderr))
@@ -757,10 +847,15 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--test-name", default="test")
     ps.add_argument("--seed", type=int, default=None, help="Optional split random seed metadata.")
     ps.add_argument("--set-readonly", action="store_true", help="Mark split file read-only at the OS level.")
+    ps.add_argument("--anchor-git", action="store_true", help="Record current Git HEAD commit metadata in manifest.")
+    ps.add_argument("--require-clean-git", action="store_true", help="Implies --anchor-git and fails if Git worktree is dirty.")
+    ps.add_argument("--anchor-file", default="", help="Write a read-only anti-backdating anchor receipt JSON.")
+    ps.add_argument("--prev-anchor", default="", help="Optional predecessor anchor receipt path to chain.")
 
     pv = sub.add_parser("verify", help="Verify split file SHA-256 and re-check leakage constraints.")
     pv.add_argument("target", nargs="?", default="", help="Optional target split file override.")
     pv.add_argument("--manifest", required=True, help="Path to split manifest JSON.")
+    pv.add_argument("--anchor-file", default="", help="Optional anti-backdating anchor receipt JSON to verify.")
     return p
 
 

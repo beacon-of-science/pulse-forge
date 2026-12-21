@@ -22,6 +22,12 @@ import subprocess
 import sys
 from typing import Any
 
+_SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import _anchor  # noqa: E402
+
 REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 
 
@@ -88,6 +94,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--add-subdir", default="added_cases", help="Subdirectory inside --out-dir for appended files.")
     parser.add_argument("--note", default="", help="Reason or verdict tag recorded in lineage.")
     parser.add_argument("--set-readonly", action="store_true", help="Mark evolved oracle files read-only.")
+    parser.add_argument("--anchor-git", action="store_true", help="Record current Git HEAD commit metadata in evolved manifest.")
+    parser.add_argument("--require-clean-git", action="store_true", help="Implies --anchor-git and fails if Git worktree is dirty.")
+    parser.add_argument("--anchor-file", default="", help="Write a read-only anti-backdating anchor receipt JSON after lineage is attached.")
+    parser.add_argument("--prev-anchor", default="", help="Optional predecessor anchor receipt path to chain.")
     args = parser.parse_args(argv)
 
     scripts_dir = pathlib.Path(__file__).resolve().parent
@@ -181,47 +191,75 @@ def main(argv: list[str] | None = None) -> int:
             for rel in copied_sub:
                 added_rel_files.append((pathlib.PurePosixPath(add_subdir) / ap.name / rel).as_posix())
 
-    # Step 4: Seal evolved directory with seal_oracle.py.
+    # Step 4: Seal evolved directory with seal_oracle.py (do NOT write anchor receipt yet; lineage is added next).
     seal_args = ["seal", str(out_dir), "--out", str(manifest_out)]
     if args.set_readonly:
         seal_args.append("--set-readonly")
+    if args.anchor_git:
+        seal_args.append("--anchor-git")
+    if args.require_clean_git:
+        seal_args.append("--require-clean-git")
     res_seal = _run_seal_oracle(scripts_dir, *seal_args)
     if res_seal.returncode != 0:
         print(json.dumps({"status": "FAIL", "error": "SEAL_FAILED", "detail": res_seal.stderr.strip()}), file=sys.stderr)
         return 1
 
-    # Step 5: Attach lineage metadata and immediately re-verify.
+    # Step 5: Attach lineage metadata (including parent_root_hash), optionally write receipt, and immediately re-verify.
     new_manifest: dict[str, Any] = json.loads(manifest_out.read_text(encoding="utf-8"))
     new_manifest["lineage"] = {
         "parent_manifest": str(base_manifest),
         "parent_target_root": str(base_root),
         "parent_file_count": int(base_data.get("file_count", 0)),
+        "parent_root_hash": base_data.get("root_hash"),
         "added_subdir": add_subdir,
         "added_files": sorted(added_rel_files),
         "note": args.note,
     }
     manifest_out.write_text(json.dumps(new_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    ver_new = _run_seal_oracle(scripts_dir, "verify", "--manifest", str(manifest_out))
+    anchor_file_out: str | None = None
+    verify_args = ["verify", "--manifest", str(manifest_out)]
+    if args.anchor_file:
+        git_anchor = new_manifest.get("git_anchor")
+        if git_anchor is None:
+            git_anchor = _anchor.collect_git_anchor(out_dir)
+        prev_p = pathlib.Path(args.prev_anchor) if args.prev_anchor else None
+        try:
+            _anchor.write_anchor_receipt(
+                receipt_path=pathlib.Path(args.anchor_file),
+                manifest_path=manifest_out,
+                manifest_schema=str(new_manifest.get("schema", "pulse-forge.oracle-seal.v1")),
+                root_hash=str(new_manifest.get("root_hash", "")),
+                git_anchor=git_anchor,
+                prev_anchor=prev_p,
+                readonly=True,
+            )
+        except (OSError, FileNotFoundError) as exc:
+            print(json.dumps({"status": "FAIL", "error": f"ANCHOR_WRITE_FAILED: {exc}"}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        anchor_file_out = str(pathlib.Path(args.anchor_file).resolve())
+        verify_args.extend(["--anchor-file", anchor_file_out])
+
+    ver_new = _run_seal_oracle(scripts_dir, *verify_args)
     if ver_new.returncode != 0:
         print(json.dumps({"status": "FAIL", "error": "EVOLVED_VERIFY_FAILED", "detail": ver_new.stderr.strip()}), file=sys.stderr)
         return 1
 
-    print(
-        json.dumps(
-            {
-                "status": "EVOLVED",
-                "out_dir": str(out_dir),
-                "manifest": str(manifest_out),
-                "parent_file_count": int(base_data.get("file_count", 0)),
-                "file_count": int(new_manifest["file_count"]),
-                "added_count": len(added_rel_files),
-                "added_files": sorted(added_rel_files),
-                "readonly_applied": bool(args.set_readonly),
-            },
-            ensure_ascii=False,
-        )
-    )
+    out_summary: dict[str, Any] = {
+        "status": "EVOLVED",
+        "out_dir": str(out_dir),
+        "manifest": str(manifest_out),
+        "root_hash": new_manifest.get("root_hash"),
+        "parent_file_count": int(base_data.get("file_count", 0)),
+        "parent_root_hash": base_data.get("root_hash"),
+        "file_count": int(new_manifest["file_count"]),
+        "added_count": len(added_rel_files),
+        "added_files": sorted(added_rel_files),
+        "readonly_applied": bool(args.set_readonly),
+    }
+    if anchor_file_out is not None:
+        out_summary["anchor_file"] = anchor_file_out
+    print(json.dumps(out_summary, ensure_ascii=False))
     return 0
 
 

@@ -7,7 +7,7 @@
 
 简体中文 | [English](./README.en.md)
 
-一套配合 Antigravity 和本地 OpenAI Codex CLI 使用的双轨科研工作流，用来做两类事：
+一套配合 Antigravity 使用的双轨科研工作流（支持 OpenAI Codex CLI、Gemini CLI、OpenAI 兼容接口与自定义本地 CLI），用来做两类事：
 
 - **数学、算法与形式化验证（`formal`）**：推导定理、找更快的算法、写 Lean 4 证明。
 - **实验与机器学习研究（`empirical`）**：生物医学信号（脑电/心电/皮电/影像）、化学材料、生物信息、时序预测和一般建模实验。
@@ -190,9 +190,11 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
 ## 工程特点
 
 - **零第三方依赖**：全部调度和校验脚本只用 Python 标准库，Windows、macOS、Linux 都能直接跑，并带 PowerShell 等价脚本。
+- **支持跨模型互审**：通过统一的 `invoke_research.py` 适配 `codex`、`gemini`、`openai-compat`（DeepSeek、Qwen、Ollama、vLLM 等，密钥只从环境变量读取且绝不写日志）和 `custom-cmd`；双净室可以正反分用不同模型。
+- **理论轨 Lean 4 硬闸门**：`verify_lean.py` 会跳过注释、字符串和带撇号变量名，静态拦截 `sorry`、`admit`、`axiom`、`native_decide`、`unsafe` 等漏洞，并支持冷构建和 `#print axioms` 白名单检查。
+- **防回溯时间锚点**：所有封存清单带确定性顶层 `root_hash`，可选绑定当前 Git 提交（`--anchor-git` / `--require-clean-git`）并生成只读链式回执（`--anchor-file` / `--prev-anchor`），防止送审前把考卷和清单一块儿调包。
 - **防泄漏和负控都做成了小工具**：支持多折分组与时间顺序校验（`seal_split.py`），以及按整段试次做双侧置换、防极端震荡的标签打乱检查和常数预测塌缩检测（`eval_controls.py`）。
 - **审稿能形成闭环**：可以同时开一正一反两个净室对撞（`dialectic_spark.py`），让审稿输出结构化裁决并自动生成修改清单（`audit_verdict.py`），把新发现的反例追加进新版只读考卷（`evolve_oracle.py`）。
-- **不绑定死某一个模型**：默认沿用本机 `~/.codex/config.toml` 的配置，启动时自动探测 Codex CLI 参数兼容新旧版本；超时会自动熔断，每次会话都留下完整日志。
 - **默认沙箱隔离**：需要跨目录操作时才手动开启放行参数；研究 AI/Agent 本身问题时可显式关掉默认的身份屏蔽检查。
 
 ## 目录结构与测试
@@ -209,14 +211,18 @@ pulse-forge/
 │   ├── SKILL.md
 │   ├── references/
 │   └── scripts/
+│       ├── _anchor.py
+│       ├── _backends.py
 │       ├── init_lab.py
 │       ├── seal_oracle.py
 │       ├── seal_split.py
 │       ├── eval_controls.py
+│       ├── verify_lean.py
 │       ├── audit_verdict.py
 │       ├── evolve_oracle.py
 │       ├── dialectic_spark.py
 │       ├── pulse_status.py
+│       ├── invoke_research.py
 │       ├── invoke_research_codex.py
 │       └── invoke_research_codex.ps1
 ├── tests/test_smoke.py

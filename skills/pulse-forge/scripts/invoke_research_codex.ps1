@@ -35,6 +35,9 @@ param(
     [string]$SealedTarget = "",
 
     [Parameter(Mandatory = $false)]
+    [string]$SealedAnchor = "",
+
+    [Parameter(Mandatory = $false)]
     [string]$Prompt = "",
 
     [Parameter(Mandatory = $false)]
@@ -251,6 +254,13 @@ function Invoke-SealVerify([string]$PhaseLabel) {
         }
     }
     $verArgs = @("-B", "-X", "utf8", $sealScript, "verify", "--manifest", $resolvedManifest)
+    if (-not [string]::IsNullOrWhiteSpace($SealedAnchor)) {
+        if (-not (Test-Path -LiteralPath $SealedAnchor -PathType Leaf)) {
+            Write-Error "[$PhaseLabel] SealedAnchor not found: $SealedAnchor"
+            exit 3
+        }
+        $verArgs += @("--anchor-file", (Resolve-Path -LiteralPath $SealedAnchor).Path)
+    }
     if (-not [string]::IsNullOrWhiteSpace($SealedTarget)) {
         $verArgs += (Resolve-Path -LiteralPath $SealedTarget).Path
     }
@@ -358,6 +368,7 @@ function Write-SessionMeta([string]$Sid, [int]$ProcId, [string]$State, [Nullable
     }
     $meta = [ordered]@{
         schema                  = "pulse-forge.session.v1"
+        backend                 = "codex"
         tag                     = $Tag
         role                    = $Role
         stance                  = if ([string]::IsNullOrWhiteSpace($Stance)) { $null } else { $Stance }
@@ -374,6 +385,7 @@ function Write-SessionMeta([string]$Sid, [int]$ProcId, [string]$State, [Nullable
         prompt_chars            = $PromptText.Length
         spark_over_prompt_warn  = $sparkOverPromptWarning
         sealed_manifest         = if ([string]::IsNullOrWhiteSpace($SealedManifest)) { $null } else { (Resolve-Path -LiteralPath $SealedManifest).Path }
+        sealed_anchor           = if ([string]::IsNullOrWhiteSpace($SealedAnchor)) { $null } else { (Resolve-Path -LiteralPath $SealedAnchor).Path }
         stream_jsonl            = $streamPath
         final_markdown          = $finalPath
         stderr_log              = $stderrPath
