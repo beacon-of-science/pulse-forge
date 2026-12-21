@@ -7,82 +7,84 @@
 
 [简体中文](./README.md) | English
 
-A dual-track research workflow for Antigravity and local OpenAI Codex CLI:
+A dual-track research workflow for Antigravity and local OpenAI Codex CLI, built for two kinds of work:
 
-- **Formal & Theoretical (`formal`)**: math proofs, algorithm design, Lean 4 formalization, and low-level systems invariants.
-- **Empirical & Experimental (`empirical`)**: biomedical engineering (EEG/ECG/imaging/clinical), chemistry and materials, bioinformatics, physics/time-series, and general ML experiments.
+- **Math, algorithms, and formal verification (`formal`)**: proving theorems, designing faster algorithms, and writing Lean 4 checks.
+- **Empirical and ML research (`empirical`)**: biomedical signals (EEG/ECG/EDA/imaging), chemistry and materials, bioinformatics, time-series forecasting, and general modeling studies.
 
-## Background
+## Why split the work up
 
-When using models on research problems, two failure modes show up repeatedly:
+When you use coding models for open-ended research, two things go wrong over and over:
 
-- Over-specified prompts push the model toward filling in existing steps rather than questioning assumptions or trying another angle.
-- Running solution authoring and test creation in the same session makes it easy to pick convenient test cases that skip degenerate boundaries.
+1. **Over-specified prompts kill fresh ideas.** The more checklists and templates you hand the model upfront, the more it plays safe and fills in blanks instead of questioning assumptions.
+2. **Writing the solution and grading it in the same session invites fake high scores.** It is far too easy to miss edge cases or quietly benefit from duplicate rows, time drift, or leaky splits.
 
-PulseForge separates those stages across isolated directories, read-only benchmark files, and an independent audit session.
+PulseForge keeps it simple: **separate idea generation, implementation, and hostile review into isolated folders and sessions, and lock the benchmark files read-only.**
 
-## Workflow
+## How it works
 
 ```mermaid
 flowchart LR
-    A["1. Distill & seal oracle"] --> B["2. Clean-room spark"]
-    B --> C["3. Prior-art check"]
-    C --> D["4. solver run"]
-    D --> E["5. Independent auditor"]
-    E -->|"Pass"| A
-    E -->|"Revise"| D
+    A["1. Write short brief & lock tests"] --> B["2. Empty-room brainstorming"]
+    B --> C["3. Check prior papers"]
+    C --> D["4. Implement & prove"]
+    D --> E["5. Independent review & counterexamples"]
+    E -->|"Issues found: revise"| D
+    E -->|"Checks pass"| A
 ```
 
-1. **Distill and seal the oracle**: Reduce the problem to a short, self-contained `CRYSTAL.md`. Store evaluation files in a separate directory, mark them read-only, and record their SHA-256 manifest via `seal_oracle.py`.
-2. **Clean-room `spark`**: Create an empty directory containing only `CRYSTAL.md`—no existing code or prior logs—and run Codex with a short prompt (1–4 sentences) without prescribing a proof path.
-3. **Prior-art check**: Search published literature to rule out known results before investing heavy compute. Absence of search hits does not establish novelty.
-4. **`solver` and independent `auditor`**: Run `solver` against the sealed oracle, verifying SHA-256 both before and after execution. Then run a separate `auditor` session under `_independent_auditor/` to write independent checks and counterexample scripts until no blocking defects remain.
+1. **Write a short brief and lock the tests**: Distill the problem into a self-contained `CRYSTAL.md`. Put evaluation files and data splits in a separate read-only folder with SHA-256 hashes so nothing can be quietly altered later.
+2. **Empty-room brainstorming (`spark`)**: Open a fresh directory containing only `CRYSTAL.md`—no old code, no long checklist—and ask 1–4 short questions. You can also launch two opposing rooms at once: one looking for a solution, the other hunting for flaws and shortcuts.
+3. **Check prior papers**: Search published literature before spending heavy effort. Not finding a paper only means nothing turned up yet—it does not prove novelty.
+4. **Solve and independently audit**: Build the proof or pipeline against the locked tests, then launch a separate `auditor` session in its own folder to write counterexample scripts and double-check everything until blocking issues are gone.
 
-## Sample runs (3 public benchmarks)
+## Three public walkthroughs
 
-### 1. Formal track: exact independence number of circulant graphs `C_n(1, d)` (see [`examples/formal-circulant/`](./examples/formal-circulant/))
+All three walkthroughs below ran on real, public problems—no synthetic toy datasets. Full notes, scripts, and verdict JSON files live under `examples/`.
 
-The workflow was run end-to-end on computing `α(C_n(1, d))` (`n ≥ 4`, `2 ≤ d ≤ floor(n/2)`):
+### 1. Math & algorithms: circulant graph independence number ([`examples/formal-circulant/`](./examples/formal-circulant/))
 
-| Stage | Record |
-| --- | --- |
-| 1. Distill & oracle | Seeded 5 deliberate errors in the problem note's example table; generated 417 ground-truth cases using two independent solvers, marked them read-only, and sealed them with SHA-256. |
-| 2. Clean-room `spark` | Caught all 5 errors by brute force in the empty workspace, derived a unified extremal expression, exposed missing-candidate counterexamples at `(16, 6)` and `(20, 8)` via a negative control, and proposed an `O(log n)` algorithm using 2D Gauss lattice reduction. |
-| 3. Prior-art check | Found published results for this graph family along with an existing `O(n)` algorithm, and separated known work from the scope of this experiment. |
-| 4. `solver` & `auditor` | `solver` narrowed the search to at most 2 lattice lines (8 candidates) and passed the sealed oracle `417/417` (`1.22 ms`). An independent `auditor` wrote its own checks across all 841 graphs with `n ≤ 60`, 12,033 dual orientations, and integers up to 4,096 bits, assigning L3 pass while noting a regression blind spot on trillion-scale inputs, an unsupported wording claim in the screening note, and a 1-line (4-candidate) reduction when only the scalar value is needed. |
+Computing the exact independence number of circulant graphs `C_n(1, d)`:
 
-A final `seal_oracle.py verify` run confirmed the oracle remained unchanged.
+- **Brief with planted traps**: Put 5 deliberate errors in the problem note's example table, and locked 417 ground-truth answers from two independent solvers as read-only files.
+- **Empty-room run**: Working in an empty folder, the session caught all 5 errors by brute force, derived a unified formula, and proposed an `O(log n)` algorithm via 2D Gauss lattice reduction.
+- **Prior-art check**: Found existing results and an `O(n)` algorithm in the literature, keeping known work separate from the experiment's scope.
+- **Result**: Passed `417/417` locked cases in `1.22 ms`; an independent auditor checked all 841 graphs with `n ≤ 60` and integers up to 4,096 bits, passing the solution while flagging a large-input regression gap and one loose wording claim.
 
-### 2. Empirical track (catching shortcuts & hallucinations): SMARTED (Zenodo `6900984`, see [`examples/empirical-smarted/`](./examples/empirical-smarted/))
+### 2. Catching fake high scores: SMARTED smartwatch emotion data ([`examples/empirical-smarted/`](./examples/empirical-smarted/))
 
-On the public multi-cohort smartwatch emotion dataset (`AG` 8 / `PwPD` 9 / `YG` 7, `24` eligible subjects, `501` 60 s non-overlapping windows, fixed order `Rest_1 -> Video_Positivi -> Rest_2 -> Video_Negativi`), locked with `seal_split.py --fold-col`:
+Using the public [SMARTED dataset on Zenodo (6900984)](https://zenodo.org/records/6900984): 24 eligible participants (adults, young adults, and Parkinson's patients) wearing a Microsoft Band 2 through a fixed sequence (`rest 1 -> positive videos -> rest 2 -> negative videos`), yielding 501 non-overlapping 60 s windows with 5-fold cross-subject splits.
 
-| Setting / Exposed shortcut | OOF AUROC | Key finding |
+This run shows **how easily an unguarded pipeline fools itself**:
+
+| Approach / Shortcut caught | Test AUC | Plain takeaway |
 | --- | ---: | --- |
-| `q_delta` ST denominator lookup (`spark`) | `0.9473` | Quantization denominator of `rest_st_n` leaked via `0.01 °C` mean rounding (raw `q` `0.7667`) |
-| HR length proxy (`auditor`) | `0.7772` | Recoverable from `hr_mean_delta` + `hr_std` |
-| Resting-phase motion (`Rest_1` vs `Rest_2`) | `0.6823` | Non-video rest segments separate by movement (`p = 0.0350`) |
-| `st_delta` (window-level perm `p = 0.0002`) | `0.6567` | Trial-block refit `p = 0.1020`; common `Rest_1` anchor collapses to `0.4961` (`p = 0.9366`) |
-| `st_delta_equal_rest_last3` (LR OOF) | `0.3137` | Model-free raw delta was `0.5463` (exact `p = 0.5478`); `0.3137` was cross-fold sign mismatch |
-| **Primary clean model (`gsr_log_plus_hrv_delta`)** | **`0.5258`** | `Macro-F1 = 0.5357`; 1,999 trial-block refits `p = 0.7130`; playback-aligned SAM valence `0.5502` |
+| Temperature-difference lookup trick | `0.947` | Because the two rest periods had different lengths, rounding decimals leaked which phase the row came from—zero emotion signal needed |
+| Heart-rate length proxy | `0.777` | Decimal patterns from integer heart rates alone recovered rest-period length |
+| Wrist movement during rest only | `0.682` | Even when no video played, participants moved differently in the two halves |
+| Clean model with shortcuts stripped | **`0.526`** | Essentially a coin flip (`p = 0.713`); the auditor also found nearly half the window time had no video playing |
 
-`R1` issued `YELLOW / L2` (also catching `video.txt` covering only `52.35%` of window time and non-propagated control failure in `eval_oracle.py`). After evolving `oracle_v2` via `evolve_oracle.py` and closing all 8 issues, `R2` verified 23 fault-injection checks and returned **`GREEN / L2`**.
+**Outcome**: Round 1 returned yellow with 8 issues (including a bug where the outer evaluator ignored a failed negative control, and a misleading `0.314` score caused by fold sign flips). After locking the new counterexamples into `oracle_v2` and fixing every issue, Round 2 cleared the run (**green, L2**): no reliable cross-subject emotion signal exists under this setup—far better than publishing a hollow high score.
 
-### 3. Empirical track (deduplication & L3 signal recovery): QoL_Stress v1.1 (Zenodo `24345701`, see [`examples/empirical-qol-stress/`](./examples/empirical-qol-stress/))
+### 3. Finding a real signal after cleaning bad data: QoL_Stress ([`examples/empirical-qol-stress/`](./examples/empirical-qol-stress/))
 
-On the public single-lead ECG + wearable EDA stress dataset, parallel clean-room sparks (`dialectic_spark.py`) caught **14 identical duplicate EDA scan pairs** in the official v1.1 release (`8` duplicate subjects; zero-ML lookup `AUROC = 0.6932`), `5` backward timestamp jumps, and an interval-filter bug. Keeping `v1` untouched, we deduplicated by connected component to **`52` unique subjects (`104` unique SHA-256 EDA hashes)** and rebuilt `4–7 s` binned derivatives:
+Using the public [QoL_Stress v1.1 dataset on Zenodo (24345701)](https://zenodo.org/records/24345701): single-lead ECG, wearable EDA, and anxiety questionnaires collected during a relaxation video and a stress task (game + Stroop).
 
-| Model / Control | OOF AUROC | Macro-F1 | PairWin | Key verification |
-| --- | ---: | ---: | ---: | --- |
-| `eda_scl_mean` (level baseline, README null) | `0.5152` | `0.5460` | `0.4808` | No detectable mean-level shift |
-| 5-feature confounder (`dur/valid/n_samp/age/wire`) | `0.6128` | `0.6191` | `0.6154` | OOF prob `r = 0.0313` vs primary (nearly orthogonal) |
-| **Primary single-record `eda_disp3_log1p`** | **`0.6568`** | **`0.6627`** | **`0.7885` (41/52)** | 95% CI `[0.5640, 0.7404]`; 2,000 refits `p = 0.02499` |
-| Strict 45-subject sensitivity (drop dup reps) | **`0.6519`** | — | — | Holds after dropping every duplicate cluster |
-| **Multimodal `ECG + EDA` (single-record)** | **`0.6775`** | `0.6141` | **`0.7885`** | Cross-watch transfer: `0.5992 / 0.7067` |
-| **EDA dispersion + 2 QC features (auditor)** | **`0.7064`** | — | — | Partial **`r = 0.487`**, joint **`p = 0.000210`**, **`OR = 3.64`** |
-| Offline paired centered `eda_disp3_log1p`* | **`0.8240`** | **`0.8077`** | **`0.8077` (42/52)** | *Uses 1:1 balanced-pair prior; offline diagnostic only |
+Before final modeling, **two opposing empty-room sessions caught a major upstream flaw**: among 60 paired participants in the official v1.1 release, **14 pairs of EDA recordings were byte-for-byte duplicates** (spanning 8 people, including 3 sharing the exact same trace—simple lookup scored `AUC = 0.693`), plus 5 backward timestamp jumps.
 
-The independent auditor issued **`YELLOW / L3`** (`0 P0`), honestly preserving the fixed `relax -> stress` protocol order and non-significant `STAI-S` dose-response (`p = 0.4767 / 0.2306`) as explicit scope boundaries.
+After deduplicating down to **52 completely distinct participants (104 unique EDA hashes)**, a genuine physiological signal held up:
+
+| Setting | Test AUC | What it shows |
+| --- | ---: | --- |
+| Average EDA level only (matches authors' README) | `0.515` | Just like the dataset authors reported, average level shows no gap |
+| Duration, valid fraction, age, device only | `0.613` | Nearly uncorrelated with the main model's predictions (`r = 0.031`) |
+| **Single-record EDA variability (main model)** | **`0.657`** | Higher during stress for 78.8% (41/52) of participants; 2,000 refit swaps gave `p = 0.025` |
+| Drop every subject from any duplicate group (45 left) | **`0.652`** | Still holds after removing all cluster representatives |
+| **ECG + EDA combined (single-record)** | **`0.678`** | Modest gain from adding ECG (cross-watch transfer `0.599 / 0.707`) |
+| **EDA variability + data-quality controls** | **`0.706`** | After controlling for duration and valid fraction: partial **`r = 0.487`**, joint **`p = 0.00021`** (`OR = 3.64`) |
+| Offline paired comparison within the same person* | **`0.824`** | *Requires both unlabeled recordings from the person; not a single-record online score |
+
+**Outcome**: The independent auditor awarded **L3 evidence (yellow)**. The fluctuation signal survives deduplication and quality controls, while staying honest about the fixed `relax -> stress` session order and the non-significant questionnaire dose-response.
 
 ## Installation and usage
 
@@ -96,7 +98,7 @@ npm install -g @openai/codex
 codex login
 ```
 
-If the browser callback does not open, use `codex login --device-auth` or set `OPENAI_API_KEY`.
+If the browser does not open automatically, run `codex login --device-auth` or set `OPENAI_API_KEY`.
 
 ### Install into Antigravity
 
@@ -113,7 +115,7 @@ git clone https://github.com/beacon-of-science/pulse-forge.git "$env:USERPROFILE
 <details>
 <summary>Install as a standalone Skill</summary>
 
-Copy `skills/pulse-forge/` to any of:
+Copy `skills/pulse-forge/` into any of:
 
 - macOS / Linux: `~/.gemini/config/skills/pulse-forge`
 - Windows: `%USERPROFILE%\.gemini\config\skills\pulse-forge`
@@ -123,18 +125,18 @@ Copy `skills/pulse-forge/` to any of:
 
 ### Prompt examples
 
-Once installed, invoke it directly from a new conversation:
+Once installed, just ask in a new chat:
 
-- `Use PulseForge to distill this problem into CRYSTAL.md and seal our benchmark as a read-only oracle.`
-- `Run a clean-room spark on CRYSTAL.md to recompute the small examples and check prior literature.`
-- `Run an independent auditor on stage1_solver and test boundary cases with counterexample scripts.`
+- `Use PulseForge to turn this project into CRYSTAL.md, split by subject, and lock the tests read-only.`
+- `Run two opposing clean-room sparks on CRYSTAL.md: one proposing a clean model, one hunting for leakage and shortcuts.`
+- `Run an independent auditor on stage1_solver with counterexample checks and output a structured verdict JSON.`
 
 <details>
 <summary>Manual CLI usage</summary>
 
 Let `<SKILL_DIR>` be the installed `pulse-forge` skill path (on Windows, replace `python3` with `python`, or use `invoke_research_codex.ps1`).
 
-Seal a read-only oracle (store the manifest outside the solver working directory):
+Seal a read-only oracle (keep the manifest outside the solver working directory):
 
 ```bash
 python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_oracle.py" \
@@ -151,7 +153,7 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
   --tag "SPARK_T1" \
   --lab-root "<LAB_ROOT>" \
   --crystal-files "<LAB_ROOT>/CRYSTAL_stage0.md" \
-  --prompt "Recompute the small examples independently, search related literature, and assess whether the open problem is directly solvable."
+  --prompt "Recompute the small examples independently, check related papers, and assess whether the open problem is directly solvable."
 
 python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
   --role spark \
@@ -159,7 +161,7 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
   --lab-root "<LAB_ROOT>" \
   --work-dir "<SPARK_WORK_DIR>" \
   --resume-session-id "<SESSION_ID>" \
-  --prompt "Write a zero-dependency script checking degenerate boundaries of the construction, plus a negative control removing one guard."
+  --prompt "Write a zero-dependency script testing edge cases of this idea, plus a negative control removing one safeguard."
 ```
 
 `solver` and independent `auditor`:
@@ -185,14 +187,13 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
 
 </details>
 
-## Implementation notes
+## How it's built
 
-- Orchestration and sealing scripts use only the Python standard library on Windows, macOS, and Linux. On Windows, `codex.cmd` is bypassed by running `node.exe` and `codex.js` directly to avoid `cmd.exe` quoting issues; `invoke_research_codex.ps1` matches Python parity for `-Stance`, `-MaxMinutes`, `-IdleTimeout`, and `split-seal.v1` dispatch.
-- `seal_split.py` validates both single `train/val/test` tables and multi-fold CV tables (`--fold-col` for GroupKFold/LOSO and `--ordered-folds` for chronological folds); `eval_controls.py` provides two-sided permutation tests (`v1.2.1` adds `--block-col` trial-block swaps), two-sided Label-Shuffle checks (`v1.2.1` adds `--max-single-dev` / `--max-std` spread guards), and prediction-collapse detection.
-- `v1.2` closes the dialectic loop: `dialectic_spark.py` launches parallel opposing clean-room sparks, `audit_verdict.py` validates `audit_verdict_<TAG>.json` consistency and builds severity-sorted fix prompts, and `evolve_oracle.py` appends confirmed counterexamples into a new read-only oracle with `lineage` metadata.
-- The orchestrator probes `codex exec --help` to choose approval flags (`--approve-for-me` or legacy fallback) and leaves model and reasoning settings to `~/.codex/config.toml` unless explicitly overridden.
-- Reference docs use abstract subagent tiers (`inherit` / `pro` and `flash`) instead of hardcoded model version names.
-- Runs sandboxed by default (`--bypass-sandbox` is opt-in) and writes JSONL logs with exact `thread_id` metadata per run. Pass `--allow-ai-identity` to disable the default identity-shield prompt check when researching AI/agent systems.
+- **Zero third-party dependencies**: All orchestration and verification scripts use only the Python standard library on Windows, macOS, and Linux, plus an equivalent PowerShell runner.
+- **Built-in anti-leakage and negative controls**: Multi-fold group and chronological split checks (`seal_split.py`), plus trial-block permutation tests, spread-guarded label-shuffle checks, and constant-prediction collapse checks (`eval_controls.py`).
+- **Closed review loop**: Parallel opposing brainstorm sessions (`dialectic_spark.py`), validated verdict JSONs with auto-generated fix briefs (`audit_verdict.py`), and monotonic oracle updates that keep older benchmarks untouched (`evolve_oracle.py`).
+- **Not locked to a single model**: Uses your local `~/.codex/config.toml` by default, detects Codex CLI flags automatically, enforces timeouts, and logs every run.
+- **Sandboxed by default**: Cross-directory access is opt-in, and the default human-voice prompt check can be turned off when researching AI/agent behavior directly.
 
 ## Layout and tests
 
