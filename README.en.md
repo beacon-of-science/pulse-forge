@@ -38,7 +38,7 @@ flowchart LR
 3. **Prior-art check**: Search published literature to rule out known results before investing heavy compute. Absence of search hits does not establish novelty.
 4. **`solver` and independent `auditor`**: Run `solver` against the sealed oracle, verifying SHA-256 both before and after execution. Then run a separate `auditor` session under `_independent_auditor/` to write independent checks and counterexample scripts until no blocking defects remain.
 
-## Sample runs
+## Sample runs (3 public benchmarks)
 
 ### 1. Formal track: exact independence number of circulant graphs `C_n(1, d)` (see [`examples/formal-circulant/`](./examples/formal-circulant/))
 
@@ -53,18 +53,36 @@ The workflow was run end-to-end on computing `α(C_n(1, d))` (`n ≥ 4`, `2 ≤ 
 
 A final `seal_oracle.py verify` run confirmed the oracle remained unchanged.
 
-### 2. Empirical track: synthetic cross-subject biosignal classification (see [`examples/empirical-biosignal/`](./examples/empirical-biosignal/))
+### 2. Empirical track (catching shortcuts & hallucinations): SMARTED (Zenodo `6900984`, see [`examples/empirical-smarted/`](./examples/empirical-smarted/))
 
-A synthetic dataset of `18` subjects (`432` windows) combines strong per-subject baseline drift with a spurious `device_batch` confounder that inverts polarity in held-out test subjects, locked with `seal_split.py`:
+On the public multi-cohort smartwatch emotion dataset (`AG` 8 / `PwPD` 9 / `YG` 7, `24` eligible subjects, `501` 60 s non-overlapping windows, fixed order `Rest_1 -> Video_Positivi -> Rest_2 -> Video_Negativi`), locked with `seal_split.py --fold-col`:
 
-| Setting / Control | Test AUROC | Test Subject Macro-F1 |
-| --- | ---: | ---: |
-| Naive random split (leaky) | `0.7919` | — |
-| `device_batch` only (honest split) | `0.1806` | `0.1762` |
-| `A0` all 6 raw features, global Z | `0.3017` | `0.3053` |
-| `A4` 4 bands, within-subject unlabeled Z | `1.0000` | `1.0000` |
+| Setting / Exposed shortcut | OOF AUROC | Key finding |
+| --- | ---: | --- |
+| `q_delta` ST denominator lookup (`spark`) | `0.9473` | Quantization denominator of `rest_st_n` leaked via `0.01 °C` mean rounding (raw `q` `0.7667`) |
+| HR length proxy (`auditor`) | `0.7772` | Recoverable from `hr_mean_delta` + `hr_std` |
+| Resting-phase motion (`Rest_1` vs `Rest_2`) | `0.6823` | Non-video rest segments separate by movement (`p = 0.0350`) |
+| `st_delta` (window-level perm `p = 0.0002`) | `0.6567` | Trial-block refit `p = 0.1020`; common `Rest_1` anchor collapses to `0.4961` (`p = 0.9366`) |
+| `st_delta_equal_rest_last3` (LR OOF) | `0.3137` | Model-free raw delta was `0.5463` (exact `p = 0.5478`); `0.3137` was cross-fold sign mismatch |
+| **Primary clean model (`gsr_log_plus_hrv_delta`)** | **`0.5258`** | `Macro-F1 = 0.5357`; 1,999 trial-block refits `p = 0.7130`; playback-aligned SAM valence `0.5502` |
 
-An independent `auditor` verified zero SHA-256 drift across both manifests and `0.0` float difference across `100` test shuffles and single-subject inference, awarding **Yellow Light (L3)**: it flagged the weak 3-seed one-sided shuffle check (`mean AUROC = 0.2595`), added a mean-centering-only ablation (`Subject Macro-F1 = 0.9861`), and demonstrated single-window collapse (`0.5117` constant output) to bound the offline calibration assumption.
+`R1` issued `YELLOW / L2` (also catching `video.txt` covering only `52.35%` of window time and non-propagated control failure in `eval_oracle.py`). After evolving `oracle_v2` via `evolve_oracle.py` and closing all 8 issues, `R2` verified 23 fault-injection checks and returned **`GREEN / L2`**.
+
+### 3. Empirical track (deduplication & L3 signal recovery): QoL_Stress v1.1 (Zenodo `24345701`, see [`examples/empirical-qol-stress/`](./examples/empirical-qol-stress/))
+
+On the public single-lead ECG + wearable EDA stress dataset, parallel clean-room sparks (`dialectic_spark.py`) caught **14 identical duplicate EDA scan pairs** in the official v1.1 release (`8` duplicate subjects; zero-ML lookup `AUROC = 0.6932`), `5` backward timestamp jumps, and an interval-filter bug. Keeping `v1` untouched, we deduplicated by connected component to **`52` unique subjects (`104` unique SHA-256 EDA hashes)** and rebuilt `4–7 s` binned derivatives:
+
+| Model / Control | OOF AUROC | Macro-F1 | PairWin | Key verification |
+| --- | ---: | ---: | ---: | --- |
+| `eda_scl_mean` (level baseline, README null) | `0.5152` | `0.5460` | `0.4808` | No detectable mean-level shift |
+| 5-feature confounder (`dur/valid/n_samp/age/wire`) | `0.6128` | `0.6191` | `0.6154` | OOF prob `r = 0.0313` vs primary (nearly orthogonal) |
+| **Primary single-record `eda_disp3_log1p`** | **`0.6568`** | **`0.6627`** | **`0.7885` (41/52)** | 95% CI `[0.5640, 0.7404]`; 2,000 refits `p = 0.02499` |
+| Strict 45-subject sensitivity (drop dup reps) | **`0.6519`** | — | — | Holds after dropping every duplicate cluster |
+| **Multimodal `ECG + EDA` (single-record)** | **`0.6775`** | `0.6141` | **`0.7885`** | Cross-watch transfer: `0.5992 / 0.7067` |
+| **EDA dispersion + 2 QC features (auditor)** | **`0.7064`** | — | — | Partial **`r = 0.487`**, joint **`p = 0.000210`**, **`OR = 3.64`** |
+| Offline paired centered `eda_disp3_log1p`* | **`0.8240`** | **`0.8077`** | **`0.8077` (42/52)** | *Uses 1:1 balanced-pair prior; offline diagnostic only |
+
+The independent auditor issued **`YELLOW / L3`** (`0 P0`), honestly preserving the fixed `relax -> stress` protocol order and non-significant `STAI-S` dose-response (`p = 0.4767 / 0.2306`) as explicit scope boundaries.
 
 ## Installation and usage
 
@@ -170,7 +188,7 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
 ## Implementation notes
 
 - Orchestration and sealing scripts use only the Python standard library on Windows, macOS, and Linux. On Windows, `codex.cmd` is bypassed by running `node.exe` and `codex.js` directly to avoid `cmd.exe` quoting issues; `invoke_research_codex.ps1` matches Python parity for `-Stance`, `-MaxMinutes`, `-IdleTimeout`, and `split-seal.v1` dispatch.
-- `seal_split.py` validates both single `train/val/test` tables and multi-fold CV tables (`--fold-col` for GroupKFold/LOSO and `--ordered-folds` for chronological folds); `eval_controls.py` provides two-sided permutation tests, two-sided Label-Shuffle checks, and prediction-collapse detection.
+- `seal_split.py` validates both single `train/val/test` tables and multi-fold CV tables (`--fold-col` for GroupKFold/LOSO and `--ordered-folds` for chronological folds); `eval_controls.py` provides two-sided permutation tests (`v1.2.1` adds `--block-col` trial-block swaps), two-sided Label-Shuffle checks (`v1.2.1` adds `--max-single-dev` / `--max-std` spread guards), and prediction-collapse detection.
 - `v1.2` closes the dialectic loop: `dialectic_spark.py` launches parallel opposing clean-room sparks, `audit_verdict.py` validates `audit_verdict_<TAG>.json` consistency and builds severity-sorted fix prompts, and `evolve_oracle.py` appends confirmed counterexamples into a new read-only oracle with `lineage` metadata.
 - The orchestrator probes `codex exec --help` to choose approval flags (`--approve-for-me` or legacy fallback) and leaves model and reasoning settings to `~/.codex/config.toml` unless explicitly overridden.
 - Reference docs use abstract subagent tiers (`inherit` / `pro` and `flash`) instead of hardcoded model version names.
@@ -184,7 +202,8 @@ pulse-forge/
 ├── ROADMAP.md
 ├── examples/
 │   ├── formal-circulant/
-│   └── empirical-biosignal/
+│   ├── empirical-smarted/
+│   └── empirical-qol-stress/
 ├── skills/pulse-forge/
 │   ├── SKILL.md
 │   ├── references/

@@ -1,0 +1,94 @@
+{
+  "schema": "pulse-forge.audit-verdict.v1",
+  "tag": "AUDIT_SMARTED_R2",
+  "track": "empirical",
+  "round": 2,
+  "created_at_utc": "2026-12-21T09:50:16.374Z",
+  "light": "GREEN",
+  "evidence_level": "L2",
+  "summary": "第一阶段按试次阶段分析及探索性自评对照结项。三份清单通过，R1 八项已完成整改。24 人均先正后负，离线分析无法分离顺序与阶段，尚无稳定的跨被试效价识别证据。",
+  "seal_verified": true,
+  "blocking_issues": [
+    {
+      "id": "R1-01",
+      "severity": "P1",
+      "title": "区分试次标签、播放覆盖与同步自评",
+      "location": "stage1_solver/r2/sync_windows.csv | stage1_solver/r2/task_oof.csv | stage1_solver/r2/sam_by_clip.csv",
+      "repro_cmd": "python -B -X utf8 logs/recheck.py",
+      "evidence": "覆盖 15,737.392/30,060 秒。245 窗排除 28 个中性窗后，自评二分类 217 窗 AUROC 0.5502，202 片段等权 0.5280。",
+      "status": "RESOLVED"
+    },
+    {
+      "id": "R1-02",
+      "severity": "P1",
+      "title": "核查协议长度代理与固定时距覆盖",
+      "location": "stage1_solver/r2/proxy_metrics.csv | stage1_solver/r2/proxy_summary.json",
+      "repro_cmd": "python -B -X utf8 logs/recheck.py",
+      "evidence": "HR 代理 0.7772，等分钟 0.7727。皮温分母查表 0.9473，仅 206/501 窗等于实际点数。已披露代理与覆盖限制，未断言模型实际利用了代理。",
+      "status": "RESOLVED"
+    },
+    {
+      "id": "R1-03",
+      "severity": "P1",
+      "title": "传播负控失败并核查预测键、指标和置换集合",
+      "location": "stage1_solver/r2/oracle_regression.json | stage1_solver/r2/validator_regression.json",
+      "repro_cmd": "python -B -X utf8 logs/counterexamples.py\npython -B -X utf8 logs/recheck.py",
+      "evidence": "v1 对全 1 打乱漏报。v2 全 1 打乱、恒定预测、交替极值均按预期返回 1，正常对照通过。两组真实打乱及 23 项故障注入复核通过。",
+      "status": "RESOLVED"
+    },
+    {
+      "id": "R1-04",
+      "severity": "P2",
+      "title": "核对末三点原始方向与多重比较",
+      "location": "stage1_solver/r2/direction_summary.json | stage1_solver/r2/direction_folds.csv | stage1_solver/r2/direction_adjustments.csv",
+      "repro_cmd": "python -B -X utf8 logs/recheck.py",
+      "evidence": "原始 AUROC 0.546255，穷举 p = 0.547758。模型 0.313701，原 p = 0.022，Holm 与最大偏差校正后分别为 0.110、0.142。",
+      "status": "RESOLVED"
+    },
+    {
+      "id": "R1-05",
+      "severity": "P2",
+      "title": "限定交换检验及队列分层解释",
+      "location": "stage1_solver/r2/direction_draws.csv | stage1_solver/r2/direction_sensitivity.csv | stage1_solver/r2/direction_summary.json",
+      "repro_cmd": "python -B -X utf8 logs/recheck.py",
+      "evidence": "20/24 人正段更长。种子 42 的三维皮温固定分数及重训 p 为 0.021、0.110，主模型等分钟重训 0.5214、p = 0.7665。三队列只作折内分层。",
+      "status": "RESOLVED"
+    },
+    {
+      "id": "R1-06",
+      "severity": "P3",
+      "title": "补核有序原始输入与构建依赖",
+      "location": "stage1_solver/r2/ordered_inputs_manifest.json | stage1_solver/r2/replay_raw.txt",
+      "repro_cmd": "python -B -X utf8 logs/recheck.py",
+      "evidence": "有序输入摘要全部吻合。逆序模拟导致 48 段摘要全部改变、490 窗基线改变，模拟 AUROC 0.7491。历史 v1 保持原状。",
+      "status": "RESOLVED"
+    },
+    {
+      "id": "R1-07",
+      "severity": "P3",
+      "title": "按原序相邻有效 RR 记录计算差分",
+      "location": "stage1_solver/r2/sync_windows.csv | stage1_solver/r2/task_metrics.csv",
+      "repro_cmd": "python -B -X utf8 logs/recheck.py",
+      "evidence": "169 窗涉及 386 个跨隙差分。修复后无缺失，重训 AUROC 0.5252，Macro-F1 0.5331。",
+      "status": "RESOLVED"
+    },
+    {
+      "id": "R1-08",
+      "severity": "P3",
+      "title": "修正同日计数单位并统一皮温舍入精度",
+      "location": "stage1_solver/r2/sync_dates.csv | stage1_solver/r2/task_oof.csv",
+      "repro_cmd": "python -B -X utf8 logs/recheck.py",
+      "evidence": "跨折同日 6 日、8 对被试，会话重叠为 0。全段与末三点统一舍入至 0.01 °C 时为 0.6034 与 0.4950。",
+      "status": "RESOLVED"
+    }
+  ],
+  "verified_claims": [
+    "分折、v1、v2 清单复核前后验证均通过。v1 与 R1 快照一致，v2 lineage 指向 v1，原三件未变，新增两件。四个保护目录共 114 个文件前后哈希和修改时间一致。",
+    "verify_results.py 与原反例套件退出码均为 0。核验 104 组重拟合、1,368 行指标、930 个系数及 32 组置换。",
+    "主模型 501 窗 AUROC 0.5258，Macro-F1 0.5357。对照 R1 重训记录重计 1,425/1,999 次极端结果，加一双侧 p = 0.7130，未重跑全量牛顿法置换。",
+    "固定时距精确匹配 HR 8/24 人、皮温 0/24 人，皮温放宽至 ±15 秒时覆盖 17 人、364 窗。"
+  ],
+  "next_actions": [
+    "如需验证效价识别，使用顺序平衡或随机化的独立样本，预先固定同步播放、自评、基线和排除规则。"
+  ]
+}
