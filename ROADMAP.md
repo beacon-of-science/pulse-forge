@@ -53,3 +53,10 @@
 - [x] **Lean 撇号定理名解析修复（`verify_lean.py`）**：按右侧固定短语定界，支持 `add_zero_demo'` 等合法带撇号定理名。
 - [x] **两套公开实证案例可复跑套件**：在 `examples/empirical-smarted/` 与 `examples/empirical-qol-stress/` 补齐匿名派生 CSV、构建脚本与零依赖一键重训核验脚本 `reproduce.py`。
 - [x] **精简 `SKILL.md` 入口**：压至百行以内，将命令行示例拆入 `references/cli_reference.md`，并补充“开发回归集 vs 结题终考集”规范。
+
+## v2.1.1 — 跨表一致性强校验与续问边界收口（已完成）
+
+- [x] **`eval_controls.py permutation --reference-file`**：支持逐行核对预测表与参考折分/特征表的主键集合、标签、分组、折号与 `[0, 1]` 概率边界。
+- [x] **示例 `reproduce.py` 三表对齐与 RR 敏感性**：`SMARTED` 与 `QoL_Stress` 复现脚本在训练前强制校验三表逐行一致性；`SMARTED` 支持可选 `--raw-dir` 复算仅保留相邻有效 RR 差分的敏感性结果。
+- [x] **HTTP 续问显式新题面透传**：`invoke_research.py` 在 `--resume-session-id` 续问时若显式传入 `--crystal-files`，不再静默跳过，改为按本轮显式文件拷贝或内联发送。
+- [x] **文档口径与 Shell 引号修复**：修正 `cli_reference.md` 中 `helper_thm'` 的 Bash 引号，准确区分 `QoL_Stress` 重复组数/对数/涉及人数/连通组/剔除人数（`14 组 / 18 对 / 15 人 / 7 连通组 / 剔除 8 人`），并列标注置换随机流 p 值。

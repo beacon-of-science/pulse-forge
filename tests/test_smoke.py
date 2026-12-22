@@ -1491,6 +1491,129 @@ class PulseForgeSmokeTests(unittest.TestCase):
         self.assertAlmostEqual(qol_j["primary_eda_disp3_log1p"]["oof_auroc"], 0.656805, places=4)
         self.assertAlmostEqual(qol_j["ablation_and_controls"]["strict_45_subject_oof_auroc"], 0.6519, places=3)
 
+    def test_v211_cross_table_resume_and_cli_quotes(self) -> None:
+        import csv
+        import http.server
+        import re
+        import shlex
+        import shutil
+        import threading
+
+        # 1. eval_controls.py permutation --reference-file
+        ref_csv = self.tmp / "ref.csv"
+        pred_ok = self.tmp / "pred_ok.csv"
+        pred_bad_lbl = self.tmp / "pred_bad_lbl.csv"
+        pred_bad_fold = self.tmp / "pred_bad_fold.csv"
+        pred_bad_id = self.tmp / "pred_bad_id.csv"
+        ref_csv.write_text("id,subject_id,fold,label\nr1,S1,0,0\nr2,S1,0,1\nr3,S2,1,0\nr4,S2,1,1\n", encoding="utf-8")
+        pred_ok.write_text("id,subject_id,fold,y_true,y_score\nr1,S1,0,0,0.1\nr2,S1,0,1,0.9\nr3,S2,1,0,0.2\nr4,S2,1,1,0.8\n", encoding="utf-8")
+        pred_bad_lbl.write_text("id,subject_id,fold,y_true,y_score\nr1,S1,0,1,0.1\nr2,S1,0,1,0.9\nr3,S2,1,0,0.2\nr4,S2,1,1,0.8\n", encoding="utf-8")
+        pred_bad_fold.write_text("id,subject_id,fold,y_true,y_score\nr1,S1,1,0,0.1\nr2,S1,0,1,0.9\nr3,S2,1,0,0.2\nr4,S2,1,1,0.8\n", encoding="utf-8")
+        pred_bad_id.write_text("id,subject_id,fold,y_true,y_score\nr1,S1,0,0,0.1\nr2,S1,0,1,0.9\nr3,S2,1,0,0.2\nr999,S2,1,1,0.8\n", encoding="utf-8")
+
+        base_args = [
+            "--reference-file", str(ref_csv), "--id-col", "id",
+            "--ref-label-col", "label", "--ref-fold-col", "fold", "--pred-fold-col", "fold",
+            "--group-col", "subject_id", "--prob-bounds", "--n-perms", "20", "--seed", "1",
+        ]
+        r_ok = self._run_py(EVAL_CONTROLS_SCRIPT, "permutation", str(pred_ok), *base_args)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertTrue(json.loads(r_ok.stdout)["cross_table"]["verified"])
+        for bad_path, key in (
+            (pred_bad_lbl, "CROSS_TABLE_LABEL_MISMATCH"),
+            (pred_bad_fold, "CROSS_TABLE_FOLD_MISMATCH"),
+            (pred_bad_id, "CROSS_TABLE_ID_MISMATCH"),
+        ):
+            r_bad = self._run_py(EVAL_CONTROLS_SCRIPT, "permutation", str(bad_path), *base_args)
+            self.assertEqual(r_bad.returncode, 1)
+            self.assertIn(key, r_bad.stderr)
+
+        # 2. Both example reproduce.py scripts reject flipped y_true in temp copy
+        stage = self.tmp / "repro_tamper"
+        st_scripts = stage / "skills" / "pulse-forge" / "scripts"
+        st_scripts.mkdir(parents=True)
+        for fn in ("seal_split.py", "_anchor.py", "eval_controls.py", "audit_verdict.py"):
+            shutil.copyfile(SCRIPTS_DIR / fn, st_scripts / fn)
+        for ex in ("empirical-smarted", "empirical-qol-stress"):
+            src = REPO_ROOT / "examples" / ex
+            dst = stage / "examples" / ex
+            dst.mkdir(parents=True)
+            for it in src.iterdir():
+                if it.is_file() and (it.suffix in {".csv", ".json"} or it.name == "reproduce.py"):
+                    shutil.copyfile(it, dst / it.name)
+            oof_p = dst / "oof_preds_primary.csv"
+            with oof_p.open("r", encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.DictReader(f))
+            for row in rows:
+                row["y_true"] = str(1 - int(row["y_true"]))
+            with oof_p.open("w", encoding="utf-8", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=list(rows[0]))
+                w.writeheader()
+                w.writerows(rows)
+            r_fl = self._run_py(dst / "reproduce.py", "--n-refits", "5")
+            self.assertNotEqual(r_fl.returncode, 0, f"{ex} accepted flipped labels")
+            self.assertIn("CROSS_TABLE_LABEL_MISMATCH", r_fl.stderr)
+
+        # 3. HTTP resume with explicit --crystal-files B.md sends B.md
+        seen: list[str] = []
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0"))
+                seen.append(self.rfile.read(n).decode("utf-8"))
+                raw = json.dumps({"choices": [{"message": {"role": "assistant", "content": "ok"}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        c1 = self.tmp / "C1.md"
+        c2 = self.tmp / "C2.md"
+        c1.write_text("OLD_MARKER_111", encoding="utf-8")
+        c2.write_text("NEW_MARKER_222", encoding="utf-8")
+        wd = self.tmp / "resume_spark"
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            r1 = self._run_py(
+                INVOKE_MULTI_SCRIPT, "--backend", "openai-compat",
+                "--api-base", f"http://127.0.0.1:{port}/v1", "--model", "m",
+                "--role", "spark", "--tag", "R1", "--work-dir", str(wd),
+                "--crystal-files", str(c1), "--inline-files", "--prompt", "Turn 1",
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            sid = json.loads((wd / "logs" / "session_R1.json").read_text(encoding="utf-8"))["session_id"]
+            r2 = self._run_py(
+                INVOKE_MULTI_SCRIPT, "--backend", "openai-compat",
+                "--api-base", f"http://127.0.0.1:{port}/v1", "--model", "m",
+                "--role", "spark", "--tag", "R2", "--work-dir", str(wd),
+                "--resume-session-id", sid, "--crystal-files", str(c2), "--inline-files",
+                "--prompt", "Turn 2",
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn("NEW_MARKER_222", seen[-1])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 4. All bash code blocks in cli_reference.md have balanced shell quotes
+        cli_md = (REPO_ROOT / "skills" / "pulse-forge" / "references" / "cli_reference.md").read_text(encoding="utf-8")
+        blocks = re.findall(r"```bash\s*(.*?)```", cli_md, re.DOTALL)
+        self.assertGreaterEqual(len(blocks), 1)
+        for idx, blk in enumerate(blocks, start=1):
+            # Collapse backslash line continuations just like bash does
+            joined = blk.replace("\\\n", " ").replace("\\\r\n", " ")
+            try:
+                shlex.split(joined, posix=True, comments=True)
+            except ValueError as exc:
+                self.fail(f"Unbalanced quotes in cli_reference.md bash block #{idx}: {exc}")
+
 
 if __name__ == "__main__":
     unittest.main()

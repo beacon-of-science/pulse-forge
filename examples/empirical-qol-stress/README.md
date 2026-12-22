@@ -6,7 +6,7 @@ This directory records a sanitized summary of an end-to-end **PulseForge v1.2** 
 
 During Beat-2 parallel clean-room exploration (`dialectic_spark.py`), `proposer` and `confounder-hunter` exposed three real defects before locking the final benchmark:
 
-1. **Duplicate EDA scans in the public v1.1 archive**: out of `120` paired records (`60` complete-pair subjects), **`14` identical EDA content-hash pairs** span `8` duplicate subjects (including a 3-subject cluster sharing identical EDA curves; zero-ML duplicate lookup scores **`AUROC = 0.6932`**).
+1. **Duplicate EDA scans in the public v1.1 archive**: out of `120` paired records (`60` complete-pair subjects), **`14` identical EDA content-hash groups** (`12` pairs and `2` triples = **`18` equal-record pairs**) span **`15` subjects / `7` connected components** (zero-ML duplicate lookup scores **`AUROC = 0.6932`**). Keeping 1 canonical participant per component drops **`8`** subjects (`52` remain, `104` unique hashes); dropping all `15` involved leaves `45`.
 2. **Timestamp spacing and backward jumps**: `time_sec` repeats at `0 s` and steps by `5–6 s` (causing a naive `0.5–2.5 s` filter to yield zero diff pairs), and `5` scans contain ~`3,595 s` backward jumps.
 3. **ECG polarity/HR mismatch**: roughly half of raw single-lead scans showed R-peak HR differing from device HR by `> 10 bpm`.
 
@@ -27,8 +27,9 @@ We preserved `v1` untouched and built a clean deduplicated **`v2` oracle** keepi
 # Offline zero-dependency reproduction (seconds)
 python -B -X utf8 examples/empirical-qol-stress/reproduce.py --n-refits 200
 
-# Full 2,000 subject-level label-swap refits
-python -B -X utf8 examples/empirical-qol-stress/reproduce.py --n-refits 2000
+# Full 2,000 subject-level label-swap refits (stdlib random.Random(42) -> p = 0.015992, 32/2001;
+# archived v1.2 NumPy RNG run reported p = 0.02499; same decision at alpha = 0.05)
+python -B -X utf8 examples/empirical-qol-stress/reproduce.py --n-refits 2000 --seed 42
 
 # Optional: rebuild derived CSVs from raw Zenodo 24345701 files (CC-BY-4.0)
 python -B -X utf8 examples/empirical-qol-stress/build_qol_v2_dataset.py --raw-dir /path/to/QoL_Stress/data --out-dir /tmp/qol_rebuilt
@@ -44,7 +45,7 @@ python -B -X utf8 examples/empirical-qol-stress/build_qol_v2_dataset.py --raw-di
 | 5-feature confounder model (`dur/valid/n_samp/age/wire`) | `0.6128` | `0.6191` | `0.6154` | OOF prob `r = 0.0313` vs primary model (nearly orthogonal) |
 | 2 QC features (`valid_frac` + `duration`) | `0.5987` | — | — | Independent auditor split |
 | **Primary single-recording `eda_disp3_log1p`** | **`0.6568`** | **`0.6627`** | **`0.7885` (41/52)** | 95% CI `[0.5640, 0.7404]`; 2,000 refit swaps **`p = 0.02499`** |
-| Strict 45-subject sensitivity (drop all 7 dup reps) | **`0.6519`** | — | — | Robust after removing every duplicate cluster |
+| Strict 45-subject sensitivity (drop all 15 involved in dup groups) | **`0.6519`** | — | — | `60 - 15 = 45`; signal holds with all duplicate components removed |
 | **Multimodal `ECG + EDA` (single-recording)** | **`0.6775`** | `0.6141` | **`0.7885`** | Cross-watch leave-out: `0.5992 / 0.7067` |
 | **EDA dispersion + 2 QC features (auditor check)** | **`0.7064`** | — | — | Refit delta 95% CI `[0.0106, 0.2384]`; partial **`r = 0.487`**, joint **`p = 0.000210`**, **`OR = 3.64`** |
 | Offline within-subject centered `eda_disp3_log1p`* | **`0.8240`** | **`0.8077`** | **`0.8077` (42/52)** | *Embeds 1:1 balanced-pair prior; not deployable single-record |

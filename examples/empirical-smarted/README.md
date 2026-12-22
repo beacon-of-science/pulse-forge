@@ -28,8 +28,12 @@ Every participant completed the fixed sequence `Rest_1 -> Video_Positivi -> Rest
 # Offline zero-dependency reproduction (seconds)
 python -B -X utf8 examples/empirical-smarted/reproduce.py --n-refits 200
 
-# Full 1,999 trial-block label-swap refits
-python -B -X utf8 examples/empirical-smarted/reproduce.py --n-refits 1999
+# Full 1,999 trial-block label-swap refits (stdlib random.Random(42) -> p = 0.730000, 1460/2000;
+# archived v1.2 NumPy RNG run reported p = 0.7130; same decision at alpha = 0.05)
+python -B -X utf8 examples/empirical-smarted/reproduce.py --n-refits 1999 --seed 42
+
+# Optional: also check contiguous valid RR sensitivity (169 affected windows, 386 cross-gap diffs, AUROC 0.525170)
+python -B -X utf8 examples/empirical-smarted/reproduce.py --n-refits 200 --raw-dir /path/to/SMARTED/Dataset/Smartwatch
 
 # Optional: rebuild derived CSVs from raw Zenodo 6900984 files (CC-BY-4.0)
 python -B -X utf8 examples/empirical-smarted/build_dataset.py --raw-dir /path/to/SMARTED/Dataset/Smartwatch --out-dir /tmp/smarted_rebuilt

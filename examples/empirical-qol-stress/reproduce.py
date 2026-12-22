@@ -203,15 +203,49 @@ def pair_win_rate(rows: list[dict[str, Any]], scores: list[float]) -> tuple[int,
     return wins, total, (wins / total if total else 0.0)
 
 
-def load_data() -> list[dict[str, Any]]:
-    with (HERE / "qol_dedup_features.csv").open("r", encoding="utf-8", newline="") as f:
-        feat_rows = list(csv.DictReader(f))
-    with (HERE / "cv_folds.csv").open("r", encoding="utf-8", newline="") as f:
-        fold_map = {r["record_id"]: int(r["fold"]) for r in csv.DictReader(f)}
+def _index_csv_unique(path: pathlib.Path, key_col: str) -> dict[str, dict[str, str]]:
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        raise ValueError(f"Empty CSV table: {path.name}")
+    out: dict[str, dict[str, str]] = {}
+    for idx, r in enumerate(rows, start=1):
+        k = str(r.get(key_col, "")).strip()
+        if not k:
+            raise ValueError(f"Empty '{key_col}' in {path.name} row {idx}")
+        if k in out:
+            raise ValueError(f"Duplicate '{key_col}={k}' in {path.name}")
+        out[k] = r
+    return out
 
+
+def verify_three_tables() -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+    feat_map = _index_csv_unique(HERE / "qol_dedup_features.csv", "record_id")
+    fold_map = _index_csv_unique(HERE / "cv_folds.csv", "record_id")
+    pred_map = _index_csv_unique(HERE / "oof_preds_primary.csv", "record_id")
+    if set(feat_map) != set(fold_map) or set(feat_map) != set(pred_map):
+        raise ValueError("CROSS_TABLE_ID_MISMATCH across qol_dedup_features.csv, cv_folds.csv, oof_preds_primary.csv")
+    for rid in sorted(feat_map):
+        fr_f, fr_c, pr = feat_map[rid], fold_map[rid], pred_map[rid]
+        if not (fr_f["subject_id"] == fr_c["subject_id"] == pr["subject_id"]):
+            raise ValueError(f"CROSS_TABLE_SUBJECT_MISMATCH at {rid}")
+        if fr_f["phase"] != fr_c["phase"]:
+            raise ValueError(f"CROSS_TABLE_PHASE_MISMATCH at {rid}")
+        if not (int(fr_f["label"]) == int(fr_c["label"]) == int(pr["y_true"])):
+            raise ValueError(f"CROSS_TABLE_LABEL_MISMATCH at {rid}")
+        if int(fr_c["fold"]) != int(pr["fold"]):
+            raise ValueError(f"CROSS_TABLE_FOLD_MISMATCH at {rid}")
+        score = float(pr["y_score"])
+        if not math.isfinite(score) or score < 0.0 or score > 1.0:
+            raise ValueError(f"INVALID_OOF_PROBABILITY at {rid}: {score}")
+    return feat_map, fold_map, pred_map
+
+
+def load_data() -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
+    feat_map, fold_map, pred_map = verify_three_tables()
     rows: list[dict[str, Any]] = []
-    for r in feat_rows:
-        rid = r["record_id"]
+    for rid in sorted(feat_map):
+        r = feat_map[rid]
         rows.append(
             {
                 "record_id": rid,
@@ -219,7 +253,7 @@ def load_data() -> list[dict[str, Any]]:
                 "dup_cluster_id": r["dup_cluster_id"],
                 "phase": r["phase"],
                 "label": int(r["label"]),
-                "fold": fold_map[rid],
+                "fold": int(fold_map[rid]["fold"]),
                 "eda_hash12": r["eda_hash12"],
                 "wire_id": r["wire_id"],
                 "age": float(r["age"]),
@@ -237,7 +271,7 @@ def load_data() -> list[dict[str, Any]]:
             }
         )
     rows.sort(key=lambda r: r["record_id"])
-    return rows
+    return rows, pred_map
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -246,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
-    rows = load_data()
+    rows, pred_map = load_data()
     if len(rows) != 104:
         raise AssertionError(f"Expected 104 deduplicated records, got {len(rows)}")
     if len({r["eda_hash12"] for r in rows}) != 104:
@@ -313,10 +347,8 @@ def main(argv: list[str] | None = None) -> int:
     scores_qc2_eda = oof_logreg(X_qc2_eda, y, folds, c_val=0.5)
     scores_offline = oof_logreg(X_offline, y, folds, c_val=0.5)
 
-    # Compare reproduced primary OOF probabilities against archived CSV
-    with (HERE / "oof_preds_primary.csv").open("r", encoding="utf-8", newline="") as f:
-        arch = {r["record_id"]: float(r["y_score"]) for r in csv.DictReader(f)}
-    max_oof_diff = max(abs(s - arch[r["record_id"]]) for r, s in zip(rows, scores_primary))
+    # Compare reproduced primary OOF probabilities against verified archived CSV
+    max_oof_diff = max(abs(s - float(pred_map[r["record_id"]]["y_score"])) for r, s in zip(rows, scores_primary))
     if max_oof_diff > 1e-4:
         raise AssertionError(f"Reproduced primary OOF deviates from archive: max_abs_diff={max_oof_diff}")
 
@@ -374,8 +406,14 @@ def main(argv: list[str] | None = None) -> int:
         [
             sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "eval_controls.py"),
             "permutation", str(HERE / "oof_preds_primary.csv"),
+            "--reference-file", str(HERE / "cv_folds.csv"),
+            "--id-col", "record_id",
+            "--ref-label-col", "label",
+            "--ref-fold-col", "fold",
+            "--pred-fold-col", "fold",
             "--group-col", "subject_id",
             "--perm-mode", "group",
+            "--prob-bounds",
             "--n-perms", "200",
             "--seed", str(args.seed),
         ],
@@ -384,6 +422,8 @@ def main(argv: list[str] | None = None) -> int:
     if r_perm.returncode != 0:
         raise RuntimeError(f"eval_controls failed: {r_perm.stderr}")
     perm_json = json.loads(r_perm.stdout)
+    if perm_json.get("status") != "PASS":
+        raise AssertionError(f"Expected QoL_Stress fixed-pred status PASS, got {perm_json.get('status')}")
 
     rv = subprocess.run(
         [sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "audit_verdict.py"), "validate", str(HERE / "audit_verdict_r1.json")],
@@ -420,6 +460,7 @@ def main(argv: list[str] | None = None) -> int:
         },
         "verdict_valid": True,
         "split_seal_valid": True,
+        "three_table_aligned": True,
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

@@ -70,9 +70,9 @@ This run shows **how easily an unguarded pipeline fools itself**:
 
 Using the public [QoL_Stress v1.1 dataset on Zenodo (24345701)](https://zenodo.org/records/24345701): single-lead ECG, wearable EDA, and anxiety questionnaires collected during a relaxation video and a stress task (game + Stroop).
 
-Before final modeling, **two opposing empty-room sessions caught a major upstream flaw**: among 60 paired participants in the official v1.1 release, **14 pairs of EDA recordings were byte-for-byte duplicates** (spanning 8 people, including 3 sharing the exact same trace—simple lookup scored `AUC = 0.693`), plus 5 backward timestamp jumps.
+Before final modeling, **two opposing empty-room sessions caught a major upstream flaw**: among 60 paired participants (`120` records) in the official v1.1 release, **14 groups of EDA recordings were byte-for-byte duplicates** (12 pairs and 2 triples = **18 equal-record pairs**, spanning **15 participants / 7 connected components**—simple lookup scored `AUC = 0.693`), plus 5 backward timestamp jumps.
 
-After deduplicating down to **52 completely distinct participants (104 unique EDA hashes)**, a genuine physiological signal held up:
+Keeping one canonical participant per connected component (**dropping 8 participants**, leaving **52 unique participants / 104 unique EDA hashes**; dropping all 15 involved leaves 45), a genuine physiological signal held up:
 
 | Setting | Test AUC | What it shows |
 | --- | ---: | --- |
