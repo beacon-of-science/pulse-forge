@@ -283,10 +283,14 @@ def cmd_permutation(args: argparse.Namespace) -> int:
     null_sorted = sorted(null_aurocs)
     null_mean, null_std = mean_std(null_aurocs)
 
-    if obs_auroc < 0.35 and p_two_sided < args.alpha:
-        status = "INVERSE_SHORTCUT_DETECTED"
-    elif obs_auroc > 0.5 and p_two_sided < args.alpha:
+    significant = bool(p_two_sided < args.alpha)
+    direction = "positive" if obs_auroc > 0.5 else ("inverse" if obs_auroc < 0.5 else "neutral")
+    if not significant:
+        status = "NOT_SIGNIFICANT"
+    elif obs_auroc > 0.5:
         status = "PASS"
+    elif obs_auroc < 0.5:
+        status = "SIGNIFICANT_INVERSE"
     else:
         status = "NOT_SIGNIFICANT"
 
@@ -294,6 +298,9 @@ def cmd_permutation(args: argparse.Namespace) -> int:
     out: dict[str, Any] = {
         "command": "permutation",
         "status": status,
+        "significant": significant,
+        "direction": direction,
+        "evaluation_mode": "fixed_predictions",
         "n_samples": len(y_true),
         "n_pos": sum(y_true),
         "n_neg": len(y_true) - sum(y_true),
@@ -305,6 +312,7 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         "alpha": args.alpha,
         "threshold": args.threshold,
         "obs_auroc": round(obs_auroc, 6),
+        "auroc_delta_from_chance": round(obs_auroc - 0.5, 6),
         "macro_f1": round(macro_f1, 6),
         "group_macro_f1": round(group_macro_f1, 6) if group_macro_f1 is not None else None,
         "p_two_sided": round(p_two_sided, 6),
@@ -312,6 +320,11 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         "null_std": round(null_std, 6),
         "null_q025": round(quantile_linear(null_sorted, 0.025), 6),
         "null_q975": round(quantile_linear(null_sorted, 0.975), 6),
+        "interpretation_note": (
+            "Permutes labels against fixed prediction scores; tests score-label alignment in either "
+            "direction, not full-pipeline refit significance (run refit label-shuffle / "
+            "permutation_test_score for pipeline claims and check fold sign flips on inverse results)."
+        ),
     }
     print(json.dumps(out, ensure_ascii=False))
     return 0

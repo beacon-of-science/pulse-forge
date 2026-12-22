@@ -45,8 +45,8 @@ STATIC_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("SKIP_KERNEL_TC", re.compile(r"set_option\s+debug\.skipKernelTC\s+true")),
 ]
 
-AXIOM_DEPS_RE = re.compile(r"^'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]\s*$")
-AXIOM_NONE_RE = re.compile(r"^'([^']+)'\s+does not depend on any axioms\s*$")
+AXIOM_DEPS_RE = re.compile(r"^'(.+)'\s+depends on axioms:\s*\[([^\]]*)\]\s*$")
+AXIOM_NONE_RE = re.compile(r"^'(.+)'\s+does not depend on any axioms\s*$")
 
 
 def _is_link_or_junction(path: pathlib.Path) -> bool:

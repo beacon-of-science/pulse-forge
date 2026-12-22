@@ -13,6 +13,7 @@ Supported backends (no proprietary single-vendor lock-in):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
@@ -31,6 +32,76 @@ from typing import Any, Callable
 SUPPORTED_BACKENDS = ("codex", "gemini", "openai-compat", "custom-cmd")
 THREAD_ID_RE = re.compile(r'"thread_id"\s*:\s*"([^"]+)"')
 SESSION_ID_RE = re.compile(r'"session_id"\s*:\s*"([^"]+)"')
+BINARY_INLINE_SUFFIXES = {
+    ".pdf", ".zip", ".gz", ".tar", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+    ".npy", ".npz", ".pt", ".pth", ".onnx", ".exe", ".dll", ".so", ".dylib",
+}
+
+
+def prepare_openai_compat_inline_context(
+    files: list[pathlib.Path],
+    *,
+    inline_approved: bool,
+    max_inline_bytes: int = 262144,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Validate and explicitly inline UTF-8 context files for HTTP-only backends."""
+    unique_files: list[pathlib.Path] = []
+    seen: set[pathlib.Path] = set()
+    for raw in files:
+        rp = raw.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            unique_files.append(rp)
+    if not unique_files:
+        return "", []
+
+    entries: list[tuple[pathlib.Path, str, int, str]] = []
+    total_bytes = 0
+    for fp in unique_files:
+        if not fp.is_file():
+            raise ValueError(f"[BLOCKED: UNREADABLE_INLINE_FILE] File not found or not a regular file: {fp}")
+        if fp.suffix.lower() in BINARY_INLINE_SUFFIXES:
+            raise ValueError(
+                f"[BLOCKED: UNREADABLE_INLINE_FILE] Binary file cannot be inlined for 'openai-compat': {fp.name}"
+            )
+        raw_bytes = fp.read_bytes()
+        if b"\x00" in raw_bytes:
+            raise ValueError(
+                f"[BLOCKED: UNREADABLE_INLINE_FILE] File contains NUL bytes and cannot be inlined: {fp.name}"
+            )
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"[BLOCKED: UNREADABLE_INLINE_FILE] File is not valid UTF-8 ({fp.name}): {exc}"
+            ) from exc
+        sz = len(raw_bytes)
+        total_bytes += sz
+        if max_inline_bytes > 0 and total_bytes > max_inline_bytes:
+            raise ValueError(
+                f"[BLOCKED: INLINE_CONTEXT_TOO_LARGE] Total inline bytes ({total_bytes}) exceeds "
+                f"--max-inline-bytes ({max_inline_bytes})."
+            )
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        entries.append((fp, text, sz, digest))
+
+    if not inline_approved:
+        summary = ", ".join(f"{fp.name} ({sz} B)" for fp, _, sz, _ in entries)
+        raise ValueError(
+            "[BLOCKED: HTTP_CONTEXT_CONSENT_REQUIRED] Backend 'openai-compat' has no local filesystem tool. "
+            f"Pass --inline-files to confirm sending [{summary}] in the HTTP request."
+        )
+
+    blocks: list[str] = []
+    meta: list[dict[str, Any]] = []
+    for fp, text, sz, digest in entries:
+        blocks.append(
+            f"=== ATTACHED CONTEXT FILE: {fp.name} ({sz} bytes) ===\n"
+            f"{text.rstrip()}\n"
+            f"=== END ATTACHED CONTEXT FILE: {fp.name} ==="
+        )
+        meta.append({"name": fp.name, "path": str(fp), "bytes": sz, "sha256": digest})
+    return "\n\n".join(blocks), meta
 
 
 def _augment_path_env() -> str:

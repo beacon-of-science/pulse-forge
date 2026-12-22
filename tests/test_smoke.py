@@ -622,7 +622,7 @@ class PulseForgeSmokeTests(unittest.TestCase):
         self.assertEqual(p_pos["status"], "PASS")
         self.assertAlmostEqual(p_pos["obs_auroc"], 1.0, places=6)
 
-        # 2. Permutation test: inverse shortcut -> INVERSE_SHORTCUT_DETECTED
+        # 2. Permutation test: inverse significant signal -> SIGNIFICANT_INVERSE (fixed_predictions)
         inv_csv = self.tmp / "preds_inv.csv"
         rows_inv = ["y_true,y_score"]
         for i in range(10):
@@ -631,7 +631,22 @@ class PulseForgeSmokeTests(unittest.TestCase):
         inv_csv.write_text("\n".join(rows_inv) + "\n", encoding="utf-8")
         res_inv = self._run_py(EVAL_CONTROLS_SCRIPT, "permutation", str(inv_csv), "--n-perms", "100", "--seed", "7")
         self.assertEqual(res_inv.returncode, 0, res_inv.stderr)
-        self.assertEqual(json.loads(res_inv.stdout)["status"], "INVERSE_SHORTCUT_DETECTED")
+        inv_json = json.loads(res_inv.stdout)
+        self.assertEqual(inv_json["status"], "SIGNIFICANT_INVERSE")
+        self.assertTrue(inv_json["significant"])
+        self.assertEqual(inv_json["direction"], "inverse")
+        self.assertEqual(inv_json["evaluation_mode"], "fixed_predictions")
+
+        # 2b. Symmetric moderate signal (0.60 vs 0.40) must both be statistically significant
+        sym_pos = self.tmp / "sym_pos.csv"
+        sym_neg = self.tmp / "sym_neg.csv"
+        sym_pos.write_text("y_true,y_score\n" + "1,0.8\n"*120 + "1,0.2\n"*80 + "0,0.2\n"*120 + "0,0.8\n"*80, encoding="utf-8")
+        sym_neg.write_text("y_true,y_score\n" + "1,0.8\n"*80 + "1,0.2\n"*120 + "0,0.2\n"*80 + "0,0.8\n"*120, encoding="utf-8")
+        rp = json.loads(self._run_py(EVAL_CONTROLS_SCRIPT, "permutation", str(sym_pos), "--n-perms", "299", "--seed", "42").stdout)
+        rn = json.loads(self._run_py(EVAL_CONTROLS_SCRIPT, "permutation", str(sym_neg), "--n-perms", "299", "--seed", "42").stdout)
+        self.assertEqual(rp["status"], "PASS")
+        self.assertEqual(rn["status"], "SIGNIFICANT_INVERSE")
+        self.assertAlmostEqual(rp["p_two_sided"], rn["p_two_sided"], places=6)
 
         # 3. null-check: PASS, two-sided FAIL, LOW_PERM_COUNT warning
         res_null_ok = self._run_py(EVAL_CONTROLS_SCRIPT, "null-check", "--scores", "0.48", "0.52", "0.49", "0.51", "0.50")
@@ -723,6 +738,26 @@ class PulseForgeSmokeTests(unittest.TestCase):
         res_bad = self._run_py(AUDIT_VERDICT_SCRIPT, "validate", str(v_bad))
         self.assertEqual(res_bad.returncode, 1)
         self.assertIn("INCONSISTENT_GREEN_WITH_OPEN_BLOCKER", res_bad.stderr)
+
+        # v2.1: OPEN P0 + YELLOW must FAIL; OPEN P0 + RED passes schema with release_ready=False
+        p0_yellow = json.loads(v_path.read_text(encoding="utf-8"))
+        p0_yellow["blocking_issues"][0]["severity"] = "P0"
+        p0_yellow["light"] = "YELLOW"
+        v_p0y = self.tmp / "audit_verdict_P0Y.json"
+        v_p0y.write_text(json.dumps(p0_yellow), encoding="utf-8")
+        res_p0y = self._run_py(AUDIT_VERDICT_SCRIPT, "validate", str(v_p0y))
+        self.assertEqual(res_p0y.returncode, 1)
+        self.assertIn("INCONSISTENT_NON_RED_WITH_OPEN_P0", res_p0y.stderr)
+
+        p0_yellow["light"] = "RED"
+        v_p0r = self.tmp / "audit_verdict_P0R.json"
+        v_p0r.write_text(json.dumps(p0_yellow), encoding="utf-8")
+        res_p0r = self._run_py(AUDIT_VERDICT_SCRIPT, "validate", str(v_p0r))
+        self.assertEqual(res_p0r.returncode, 0, res_p0r.stderr)
+        p0r_out = json.loads(res_p0r.stdout)
+        self.assertTrue(p0r_out["schema_valid"])
+        self.assertFalse(p0r_out["release_ready"])
+        self.assertEqual(p0r_out["closure_decision"], "VETOED")
 
         # build-fix-prompt must pass invoke_research_codex.py IDENTITY_SHIELD
         fix_md = self.tmp / "fix_prompt_r1.md"
@@ -1326,6 +1361,135 @@ class PulseForgeSmokeTests(unittest.TestCase):
         res_lps = self._run_py(PULSE_STATUS_SCRIPT, str(lake_proj), "--json")
         self.assertEqual(res_lps.returncode, 0, res_lps.stderr)
         self.assertEqual(json.loads(res_lps.stdout)["lean_status"], "PASS")
+
+    def test_v21_regressions_and_public_examples(self) -> None:
+        import http.server
+        import shutil
+        import threading
+
+        # 1. Primed theorem name `add_zero_demo'` in stub (and real `lean` if available)
+        lean_prime_stub = self.tmp / "stub_lean_prime.py"
+        lean_prime_stub.write_text(
+            "import pathlib, sys\n"
+            "txt = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')\n"
+            "if \"#print axioms add_zero_demo'\" in txt:\n"
+            "    print(\"'add_zero_demo'' does not depend on any axioms\")\n",
+            encoding="utf-8",
+        )
+        prime_lean = self.tmp / "Prime.lean"
+        prime_lean.write_text("theorem add_zero_demo' (n : Nat) : n + 0 = n := by rfl\n", encoding="utf-8")
+        res_prime = self._run_py(
+            VERIFY_LEAN_SCRIPT, str(prime_lean),
+            "--lean-bin", str(lean_prime_stub),
+            "--theorems", "add_zero_demo'",
+        )
+        self.assertEqual(res_prime.returncode, 0, res_prime.stderr)
+        self.assertEqual(json.loads(res_prime.stdout)["theorem_axioms"]["add_zero_demo'"], [])
+
+        real_lean = shutil.which("lean") or ""
+        if not real_lean:
+            for cand in (pathlib.Path.home() / ".elan" / "bin" / "lean.exe", pathlib.Path.home() / ".elan" / "bin" / "lean"):
+                if cand.is_file():
+                    real_lean = str(cand)
+                    break
+        if real_lean:
+            r_real = self._run_py(
+                VERIFY_LEAN_SCRIPT, str(prime_lean),
+                "--lean-bin", real_lean,
+                "--theorems", "add_zero_demo'",
+            )
+            self.assertEqual(r_real.returncode, 0, r_real.stderr)
+            self.assertEqual(json.loads(r_real.stdout)["theorem_axioms"]["add_zero_demo'"], [])
+
+        # 2. HTTP inline crystal-file consent + binary rejection
+        seen_http: list[str] = []
+
+        class _InlineHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0"))
+                seen_http.append(self.rfile.read(n).decode("utf-8"))
+                body = json.dumps({"choices": [{"message": {"role": "assistant", "content": "ok"}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        marker = "PF_INLINE_MARKER_9917"
+        cfile = self.tmp / "CRYSTAL_INLINE.md"
+        cfile.write_text(f"# Crystal\nmarker={marker}\n", encoding="utf-8")
+        bfile = self.tmp / "bad.pdf"
+        bfile.write_bytes(b"%PDF-1.4\x00binary")
+        hlab = self.tmp / "inline_lab"
+        hlab.mkdir()
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _InlineHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            r_no_consent = self._run_py(
+                DIALECTIC_SPARK_SCRIPT,
+                "--backend", "openai-compat",
+                "--api-base", f"http://127.0.0.1:{port}/v1",
+                "--model", "m",
+                "--track", "empirical",
+                "--tag", "NOCONSENT",
+                "--lab-root", str(hlab),
+                "--crystal-files", str(cfile),
+            )
+            self.assertEqual(r_no_consent.returncode, 1)
+            self.assertEqual(len(seen_http), 0)
+
+            r_with_consent = self._run_py(
+                DIALECTIC_SPARK_SCRIPT,
+                "--backend", "openai-compat",
+                "--api-base", f"http://127.0.0.1:{port}/v1",
+                "--model", "m",
+                "--track", "empirical",
+                "--tag", "WITHCONSENT",
+                "--lab-root", str(hlab),
+                "--crystal-files", str(cfile),
+                "--inline-files",
+            )
+            self.assertEqual(r_with_consent.returncode, 0, r_with_consent.stderr)
+            self.assertEqual(len(seen_http), 2)
+            self.assertTrue(all(marker in body for body in seen_http))
+
+            r_bin = self._run_py(
+                INVOKE_MULTI_SCRIPT,
+                "--backend", "openai-compat",
+                "--api-base", f"http://127.0.0.1:{port}/v1",
+                "--model", "m",
+                "--role", "spark",
+                "--tag", "BINBLOCK",
+                "--lab-root", str(hlab),
+                "--crystal-files", str(bfile),
+                "--inline-files",
+                "--prompt", "Check pdf.",
+            )
+            self.assertEqual(r_bin.returncode, 1)
+            self.assertIn("UNREADABLE_INLINE_FILE", r_bin.stderr)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 3. Public walkthroughs reproduce end-to-end with stdlib only
+        res_fc = self._run_py(REPO_ROOT / "examples" / "formal-circulant" / "alpha_formula.py")
+        self.assertEqual(res_fc.returncode, 0, res_fc.stderr)
+
+        res_sm = self._run_py(REPO_ROOT / "examples" / "empirical-smarted" / "reproduce.py", "--n-refits", "10")
+        self.assertEqual(res_sm.returncode, 0, res_sm.stderr)
+        sm_j = json.loads(res_sm.stdout)
+        self.assertAlmostEqual(sm_j["primary_gsr_log_plus_hrv_delta"]["oof_auroc"], 0.525768, places=4)
+
+        res_qol = self._run_py(REPO_ROOT / "examples" / "empirical-qol-stress" / "reproduce.py", "--n-refits", "10")
+        self.assertEqual(res_qol.returncode, 0, res_qol.stderr)
+        qol_j = json.loads(res_qol.stdout)
+        self.assertAlmostEqual(qol_j["primary_eda_disp3_log1p"]["oof_auroc"], 0.656805, places=4)
+        self.assertAlmostEqual(qol_j["ablation_and_controls"]["strict_45_subject_oof_auroc"], 0.6519, places=3)
 
 
 if __name__ == "__main__":

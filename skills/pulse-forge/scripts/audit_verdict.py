@@ -135,10 +135,35 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
         errors.append(
             f"INCONSISTENT_GREEN_WITH_OPEN_BLOCKER: light='GREEN' forbidden while {open_high} OPEN P0/P1 issue(s) remain."
         )
+    if open_counts["P0"] > 0 and light != "RED":
+        errors.append(
+            f"INCONSISTENT_NON_RED_WITH_OPEN_P0: {open_counts['P0']} OPEN P0 issue(s) carry veto power and require light='RED'."
+        )
     if light == "RED" and open_high == 0:
         errors.append("MISSING_BLOCKERS_FOR_RED: light='RED' requires at least one OPEN P0 or P1 issue.")
 
+    schema_valid = len(errors) == 0
+    release_ready = bool(
+        schema_valid
+        and light == "GREEN"
+        and seal_verified is True
+        and open_high == 0
+        and lean_verified is not False
+        and anchor_verified is not False
+    )
+    if not schema_valid:
+        closure_decision = "INVALID_VERDICT"
+    elif release_ready:
+        closure_decision = "READY_TO_CLOSE"
+    elif light == "YELLOW":
+        closure_decision = "REVISION_REQUIRED"
+    else:
+        closure_decision = "VETOED"
+
     meta = {
+        "schema_valid": schema_valid,
+        "release_ready": release_ready,
+        "closure_decision": closure_decision,
         "tag": data.get("tag", ""),
         "track": data.get("track", ""),
         "round": data.get("round", 0),

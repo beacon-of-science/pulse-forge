@@ -109,6 +109,10 @@ def _build_side_cmd(
         cmd.extend(["--api-key-env", args.api_key_env])
     if args.backend_cmd:
         cmd.extend(["--backend-cmd", args.backend_cmd])
+    if args.inline_files:
+        cmd.append("--inline-files")
+    if args.max_inline_bytes != 262144:
+        cmd.extend(["--max-inline-bytes", str(args.max_inline_bytes)])
     if args.dry_run:
         cmd.append("--dry-run")
     return cmd
@@ -158,6 +162,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-base", default="")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
     parser.add_argument("--backend-cmd", default="")
+    parser.add_argument("--inline-files", action="store_true", help="Confirm sending crystal files inline for openai-compat.")
+    parser.add_argument("--max-inline-bytes", type=int, default=262144, help="Max total inline bytes for HTTP backends.")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 

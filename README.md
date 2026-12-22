@@ -40,7 +40,7 @@ flowchart LR
 
 ## 三个公开实测案例
 
-下面三个案例都是完整跑通的公开真实测试，没有用人工合成的玩具数据。完整表格、脚本和审稿记录放在 `examples/` 对应目录里。
+下面三个案例都是完整跑通的公开真实测试，没有用人工合成的玩具数据。`examples/` 里都带有派生数据表、重训核验脚本（零第三方依赖）与审稿记录；两个实证案例还附带从 Zenodo 原始文件重建特征的构建脚本（原始传感大文件按 CC-BY-4.0 单独下载，不打包进本仓库）。
 
 ### 1. 数学与算法：循环图独立数（[`examples/formal-circulant/`](./examples/formal-circulant/)）
 
@@ -189,12 +189,12 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
 
 ## 工程特点
 
-- **零第三方依赖**：全部调度和校验脚本只用 Python 标准库，Windows、macOS、Linux 都能直接跑，并带 PowerShell 等价脚本。
-- **支持跨模型互审**：通过统一的 `invoke_research.py` 适配 `codex`、`gemini`、`openai-compat`（DeepSeek、Qwen、Ollama、vLLM 等，密钥只从环境变量读取且绝不写日志）和 `custom-cmd`；双净室可以正反分用不同模型。
-- **理论轨 Lean 4 硬闸门**：`verify_lean.py` 会跳过注释、字符串和带撇号变量名，静态拦截 `sorry`、`admit`、`axiom`、`native_decide`、`unsafe` 等漏洞，并支持冷构建和 `#print axioms` 白名单检查。
+- **零第三方依赖**：全部调度、校验和三个案例的 `reproduce.py` 复现脚本只用 Python 标准库，Windows、macOS、Linux 都能直接跑，并带 PowerShell 等价脚本。
+- **支持跨模型互审**：通过统一的 `invoke_research.py` 适配 `codex`、`gemini`、`openai-compat`（DeepSeek、Qwen、Ollama、vLLM 等，密钥只从环境变量读取且绝不写日志；传文本题面须显式加 `--inline-files`，拒绝静默漏发）和 `custom-cmd`；双净室可以正反分用不同模型。
+- **理论轨 Lean 4 硬闸门**：`verify_lean.py` 会跳过注释、字符串和带撇号变量名，静态拦截 `sorry`、`admit`、`axiom`、`native_decide`、`unsafe` 等漏洞，并支持冷构建和 `#print axioms` 白名单检查（含带撇号定理名）。
 - **防回溯时间锚点**：所有封存清单带确定性顶层 `root_hash`，可选绑定当前 Git 提交（`--anchor-git` / `--require-clean-git`）并生成只读链式回执（`--anchor-file` / `--prev-anchor`），防止送审前把考卷和清单一块儿调包。
-- **防泄漏和负控都做成了小工具**：支持多折分组与时间顺序校验（`seal_split.py`），以及按整段试次做双侧置换、防极端震荡的标签打乱检查和常数预测塌缩检测（`eval_controls.py`）。
-- **审稿能形成闭环**：可以同时开一正一反两个净室对撞（`dialectic_spark.py`），让审稿输出结构化裁决并自动生成修改清单（`audit_verdict.py`），把新发现的反例追加进新版只读考卷（`evolve_oracle.py`）。
+- **防泄漏和负控都做成了小工具**：支持多折分组与时间顺序校验（`seal_split.py`），以及按整段试次做双侧置换（先判显著性再分正反方向）、防极端震荡的标签打乱检查和常数预测塌缩检测（`eval_controls.py`）。
+- **审稿能形成闭环**：可以同时开一正一反两个净室对撞（`dialectic_spark.py`），让审稿输出结构化裁决（强制 `OPEN P0` 必须亮红灯，分开输出格式合法与是否可放行）并自动生成修改清单（`audit_verdict.py`），把新发现的反例追加进新版只读考卷（`evolve_oracle.py`）。
 - **默认沙箱隔离**：需要跨目录操作时才手动开启放行参数；研究 AI/Agent 本身问题时可显式关掉默认的身份屏蔽检查。
 
 ## 目录结构与测试
@@ -204,9 +204,9 @@ pulse-forge/
 ├── plugin.json
 ├── ROADMAP.md
 ├── examples/
-│   ├── formal-circulant/
-│   ├── empirical-smarted/
-│   └── empirical-qol-stress/
+│   ├── formal-circulant/        # alpha_formula.py + crystal + README
+│   ├── empirical-smarted/       # derived CSVs + reproduce.py + build_dataset.py + verdicts
+│   └── empirical-qol-stress/    # derived CSVs + reproduce.py + build_qol_v2_dataset.py + verdict
 ├── skills/pulse-forge/
 │   ├── SKILL.md
 │   ├── references/
