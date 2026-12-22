@@ -56,11 +56,11 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/evolve_oracle.py" \
 ## 3. 负控统计、Lean 4 硬闸门与裁决校验
 
 ```bash
-# 固定预测分数双侧置换（--perm-mode auto 传 --group-col 自动按组交换；退化无可动单位返 INVALID_DESIGN）
-python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" permutation "<preds.csv>" --y-col y_true --score-col y_score --group-col subject_id --block-col trial --perm-mode auto --n-perms 1999
+# 固定预测分数双侧置换（--perm-mode auto 自动对齐组粒度；--p-mode auto 小空间精确枚举、配对大空间折半 DP；退化无可动单位返 INVALID_DESIGN）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" permutation "<preds.csv>" --y-col y_true --score-col y_score --group-col subject_id --block-col trial --perm-mode auto --p-mode auto --n-perms 1999
 
-# 同折配对模型比较与多因素归因告警（标出指标方向冲突与待做单因素消融）
-python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" compare "<cand_preds.csv>" --baseline-file "<base_preds.csv>" --id-col sample_id --fold-col fold --changed-factors eda_rate ecg_features
+# 同折配对模型比较（输出合并/折均/同折加权 AUROC 增量、方向冲突、阈值与个体配对得失及多因素消融提醒）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" compare "<cand_preds.csv>" --baseline-file "<base_preds.csv>" --id-col sample_id --group-col subject_id --fold-col fold --changed-factors eda_rate ecg_features
 
 # 管线重训 Label-Shuffle 汇总核验（双侧均值 + 单次最大偏差 + 标准差门禁）
 python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" null-check --scores 0.47 0.52 0.49 0.54 0.48 --max-single-dev 0.25 --max-std 0.15

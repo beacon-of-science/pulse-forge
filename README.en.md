@@ -78,7 +78,7 @@ Keeping one canonical participant per connected component (**dropping 8 particip
 | --- | ---: | --- |
 | Average EDA level only (matches authors' README) | `0.515` | Just like the dataset authors reported, average level shows no gap |
 | Duration, valid fraction, age, device only | `0.613` | Nearly uncorrelated with the main model's predictions (`r = 0.031`) |
-| **Single-record EDA variability (main model)** | **`0.657`** | Higher during stress for 78.8% (41/52) of participants; 2,000 refit swaps gave `p = 0.025` |
+| **Single-record EDA variability (main model)** | **`0.657`** | Higher during stress for 78.8% (41/52) of participants; 2,000 refit swaps gave `p = 0.016` with stdlib seed 42 (archived NumPy RNG `p = 0.025`; same decision at `0.05`) |
 | Drop every subject from any duplicate group (45 left) | **`0.652`** | Still holds after removing all cluster representatives |
 | **EDA rate + ECG combined (single-record)** | **`0.678`** | On the preset 5 folds, jointly adding EDA rate and three ECG-related features raised AUROC from `0.657` to `0.678` while lowering Macro-F1 from `0.663` to `0.614`; gains vary across subject splits, so ECG's standalone contribution remains unconfirmed (cross-watch transfer `0.599 / 0.707`) |
 | **EDA variability + data-quality controls** | **`0.706`** | After controlling for duration and valid fraction: partial **`r = 0.487`**, joint **`p = 0.00021`** (`OR = 3.64`) |

@@ -23,6 +23,12 @@ import subprocess
 import sys
 from typing import Any
 
+_SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import audit_verdict  # noqa: E402
+
 REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 
 
@@ -280,22 +286,14 @@ def main(argv: list[str] | None = None) -> int:
 
     seal_status = "FAIL" if has_seal_fail else ("PASS" if manifests else "NONE")
     verdict_schema_status = "FAIL" if has_verdict_fail else ("PASS" if verdicts else "NONE")
+    closure_summary: dict[str, Any] | None = None
     if not verdicts:
         verdict_status = "NONE"
     elif has_verdict_fail:
         verdict_status = "FAIL"
     else:
-        max_round = max(v.get("round", 0) for v in verdicts)
-        latest = [v for v in verdicts if v.get("round", 0) == max_round]
-        decisions = {v.get("closure_decision", "") for v in latest}
-        if "VETOED" in decisions:
-            verdict_status = "VETOED"
-        elif "REVISION_REQUIRED" in decisions:
-            verdict_status = "REVISION_REQUIRED"
-        elif "INCOMPLETE" in decisions or not manifests:
-            verdict_status = "INCOMPLETE"
-        else:
-            verdict_status = "READY_TO_CLOSE"
+        closure_summary = audit_verdict.evaluate_lab_closure(lab_root, strict=True)
+        verdict_status = str(closure_summary.get("closure_decision", "INCOMPLETE"))
 
     summary = {
         "lab_root": str(lab_root),
@@ -311,6 +309,7 @@ def main(argv: list[str] | None = None) -> int:
         "manifests": manifests,
         "verdicts": verdicts,
         "lean_checks": lean_checks,
+        "closure_reasons": closure_summary.get("reasons", []) if isinstance(closure_summary, dict) else [],
     }
 
     if args.json:
