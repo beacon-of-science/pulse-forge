@@ -284,10 +284,179 @@ def _run_cmd(argv: list[str], cwd: pathlib.Path) -> subprocess.CompletedProcess[
     )
 
 
+SIGNATURE_SCHEMA = "pulse-forge.lean-signatures.v1"
+LEAN_THM_NAME_RE = re.compile(r"^[A-Za-z0-9_'.«»]+$")
+
+
+def scan_text_violations(raw_text: str, label: str) -> list[dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
+    cleaned = strip_lean_comments_and_strings(raw_text)
+    raw_lines = raw_text.splitlines()
+    clean_lines = cleaned.splitlines()
+    for idx, clean_line in enumerate(clean_lines, start=1):
+        for rule_name, pat in STATIC_RULES:
+            if pat.search(clean_line):
+                snippet = raw_lines[idx - 1].strip() if idx - 1 < len(raw_lines) else clean_line.strip()
+                violations.append(
+                    {
+                        "rule": rule_name,
+                        "file": label,
+                        "line": idx,
+                        "snippet": snippet[:200],
+                    }
+                )
+    return violations
+
+
+def load_signature_contract(path: pathlib.Path) -> tuple[str, dict[str, Any]]:
+    """Load and statically sanitize a frozen theorem signature contract (.json or .lean)."""
+    if not path.is_file():
+        raise ValueError(f"SIGNATURE_FILE_NOT_FOUND: {path}")
+
+    raw_text = path.read_text(encoding="utf-8")
+    suffix = path.suffix.lower()
+    if suffix == ".lean":
+        contract_violations = scan_text_violations(raw_text, path.name)
+        if contract_violations:
+            rules = sorted({v["rule"] for v in contract_violations})
+            raise ValueError(f"SIGNATURE_CONTRACT_VIOLATION: forbidden construct(s) {rules} in {path.name}")
+        return "lean", {"raw_lean": raw_text, "theorems": {}, "imports": [], "preamble": ""}
+
+    if suffix != ".json":
+        raise ValueError(f"SIGNATURE_UNSUPPORTED_FORMAT: expected .json or .lean, got '{path.suffix}'.")
+
+    data = json.loads(raw_text)
+    if not isinstance(data, dict):
+        raise ValueError("SIGNATURE_INVALID_JSON: root must be an object.")
+
+    if "theorems" in data:
+        if "schema" in data and data.get("schema") != SIGNATURE_SCHEMA:
+            raise ValueError(f"SIGNATURE_SCHEMA_MISMATCH: expected '{SIGNATURE_SCHEMA}', got '{data.get('schema')}'.")
+        raw_thms = data.get("theorems")
+        imports = data.get("imports", [])
+        preamble = data.get("preamble", "")
+        if not isinstance(imports, list) or not all(isinstance(x, str) for x in imports):
+            raise ValueError("SIGNATURE_INVALID_IMPORTS: 'imports' must be a list of strings.")
+        if not isinstance(preamble, str):
+            raise ValueError("SIGNATURE_INVALID_PREAMBLE: 'preamble' must be a string.")
+    else:
+        raw_thms = data
+        imports = []
+        preamble = ""
+
+    if not isinstance(raw_thms, dict) or not raw_thms:
+        raise ValueError("SIGNATURE_EMPTY_THEOREMS: contract must specify at least one theorem signature.")
+
+    parsed_thms: dict[str, dict[str, str]] = {}
+    for thm_name, spec in raw_thms.items():
+        if not isinstance(thm_name, str) or not LEAN_THM_NAME_RE.match(thm_name.strip()):
+            raise ValueError(f"SIGNATURE_INVALID_THEOREM_NAME: '{thm_name}'.")
+        name = thm_name.strip()
+        if isinstance(spec, str):
+            expected_type = spec.strip()
+            term = name
+        elif isinstance(spec, dict) and isinstance(spec.get("type"), str):
+            expected_type = spec["type"].strip()
+            term = str(spec.get("term", name)).strip()
+        else:
+            raise ValueError(f"SIGNATURE_INVALID_ENTRY: theorem '{name}' must map to a type string or {{'type': ...}}.")
+        if not expected_type or not term:
+            raise ValueError(f"SIGNATURE_EMPTY_ENTRY: theorem '{name}' has empty type or term.")
+        for field_label, snippet in ((f"{path.name}:{name}.type", expected_type), (f"{path.name}:{name}.term", term)):
+            bad = scan_text_violations(snippet, field_label)
+            if bad:
+                rules = sorted({v["rule"] for v in bad})
+                raise ValueError(f"SIGNATURE_CONTRACT_VIOLATION: forbidden construct(s) {rules} in {field_label}")
+        parsed_thms[name] = {"type": expected_type, "term": term}
+
+    if preamble:
+        bad_pre = scan_text_violations(preamble, f"{path.name}:preamble")
+        if bad_pre:
+            rules = sorted({v["rule"] for v in bad_pre})
+            raise ValueError(f"SIGNATURE_CONTRACT_VIOLATION: forbidden construct(s) {rules} in preamble")
+
+    return "json", {"raw_lean": "", "theorems": parsed_thms, "imports": imports, "preamble": preamble}
+
+
+def _run_lean_snippet(
+    runner: list[str],
+    cwd: pathlib.Path,
+    body: str,
+) -> subprocess.CompletedProcess[str]:
+    tmp_path: pathlib.Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            suffix=".lean", mode="w", encoding="utf-8", delete=False, dir=str(cwd)
+        ) as tf:
+            tf.write(body)
+            tmp_path = pathlib.Path(tf.name)
+        return _run_cmd([*runner, str(tmp_path)], cwd)
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def verify_signatures(
+    runner: list[str],
+    cwd: pathlib.Path,
+    prefix_body: str,
+    sig_kind: str,
+    sig_data: dict[str, Any],
+) -> tuple[bool, list[dict[str, str]], list[str]]:
+    """Run kernel type checks against frozen theorem signatures."""
+    mismatches: list[dict[str, str]] = []
+    errors: list[str] = []
+
+    if sig_kind == "lean":
+        check_body = prefix_body + "\n" + sig_data["raw_lean"] + "\n"
+        res = _run_lean_snippet(runner, cwd, check_body)
+        if res.returncode != 0:
+            err_txt = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[:600]
+            mismatches.append({"theorem": "<contract.lean>", "expected_type": "<lean contract>", "error": err_txt})
+            errors.append(f"SIGNATURE_MISMATCH (<contract.lean>): {err_txt}")
+            return False, mismatches, errors
+        return True, mismatches, errors
+
+    extra_imports = "\n".join(f"import {m}" for m in sig_data.get("imports", []))
+    preamble = sig_data.get("preamble", "")
+    header_parts = [p for p in (prefix_body, extra_imports, preamble) if p.strip()]
+    base_prefix = "\n\n".join(header_parts)
+    theorems: dict[str, dict[str, str]] = sig_data["theorems"]
+
+    for thm_name, spec in theorems.items():
+        guard = (
+            f"{base_prefix}\n\n"
+            "section _PulseForgeSigGuard\n"
+            f"example : {spec['type']} := {spec['term']}\n"
+            "end _PulseForgeSigGuard\n"
+        )
+        res = _run_lean_snippet(runner, cwd, guard)
+        if res.returncode != 0:
+            err_txt = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[:600]
+            mismatches.append(
+                {
+                    "theorem": thm_name,
+                    "expected_type": spec["type"],
+                    "error": err_txt,
+                }
+            )
+            errors.append(f"SIGNATURE_MISMATCH ({thm_name}): {err_txt}")
+
+    return len(mismatches) == 0, mismatches, errors
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Lean 4 compiler hard gate & static axiom/sorry verifier.")
     p.add_argument("target", help="Lean 4 project directory or single .lean file.")
     p.add_argument("--theorems", nargs="*", default=[], help="Theorem names to check via `#print axioms`.")
+    p.add_argument(
+        "--expected-signatures",
+        default="",
+        help="Optional frozen signature contract (.json or .lean) checked by the Lean kernel.",
+    )
     p.add_argument(
         "--allowed-axioms",
         nargs="*",
@@ -356,8 +525,29 @@ def main(argv: list[str] | None = None) -> int:
     forbidden_axioms: list[dict[str, Any]] = []
     unchecked_theorems: list[str] = []
     allowed_set = set(args.allowed_axioms)
+    signature_checked = False
+    signature_verified: bool | None = None
+    signature_mismatches: list[dict[str, str]] = []
+    sig_kind = ""
+    sig_data: dict[str, Any] = {}
+    check_theorems: list[str] = list(args.theorems)
 
-    if not args.static_only:
+    if args.expected_signatures:
+        if args.static_only:
+            errors.append("SIGNATURE_CHECK_REQUIRES_COMPILER: --expected-signatures cannot be used with --static-only.")
+        else:
+            try:
+                sig_kind, sig_data = load_signature_contract(pathlib.Path(args.expected_signatures).resolve())
+                if sig_kind == "json":
+                    seen_t = set(check_theorems)
+                    for tn in sig_data["theorems"].keys():
+                        if tn not in seen_t:
+                            check_theorems.append(tn)
+                            seen_t.add(tn)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                errors.append(str(exc))
+
+    if not args.static_only and not any(e.startswith(("SIGNATURE_FILE_", "SIGNATURE_CONTRACT_", "SIGNATURE_INVALID_", "SIGNATURE_SCHEMA_", "SIGNATURE_EMPTY_", "SIGNATURE_UNSUPPORTED_")) for e in errors):
         if mode == "lake_project":
             lake_runner = _resolve_tool_runner("lake", args.lake_bin)
             if lake_runner is None:
@@ -375,31 +565,22 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     build_ok = True
 
-                if build_ok and args.theorems:
-                    import_mod = args.import_module.strip() or _infer_import_module(target, lean_files)
-                    lines: list[str] = []
-                    if import_mod:
-                        lines.append(f"import {import_mod}")
-                    for thm in args.theorems:
-                        lines.append(f"#print axioms {thm}")
-                    tmp_path: pathlib.Path | None = None
-                    try:
-                        with tempfile.NamedTemporaryFile(
-                            suffix=".lean", mode="w", encoding="utf-8", delete=False, dir=str(target)
-                        ) as tf:
-                            tf.write("\n".join(lines) + "\n")
-                            tmp_path = pathlib.Path(tf.name)
-                        ax_res = _run_cmd([*lake_runner, "env", "lean", str(tmp_path)], target)
-                        combined = (ax_res.stdout or "") + "\n" + (ax_res.stderr or "")
-                        if ax_res.returncode != 0:
-                            errors.append(f"AXIOM_CHECK_FAILED: {combined.strip()[:600]}")
-                        theorem_axioms = parse_print_axioms_output(combined)
-                    finally:
-                        if tmp_path is not None:
-                            try:
-                                tmp_path.unlink(missing_ok=True)
-                            except OSError:
-                                pass
+                import_mod = args.import_module.strip() or _infer_import_module(target, lean_files)
+                prefix_body = f"import {import_mod}" if import_mod else ""
+                if build_ok and check_theorems:
+                    ax_lines = ([prefix_body] if prefix_body else []) + [f"#print axioms {thm}" for thm in check_theorems]
+                    ax_res = _run_lean_snippet([*lake_runner, "env", "lean"], target, "\n".join(ax_lines) + "\n")
+                    combined = (ax_res.stdout or "") + "\n" + (ax_res.stderr or "")
+                    if ax_res.returncode != 0:
+                        errors.append(f"AXIOM_CHECK_FAILED: {combined.strip()[:600]}")
+                    theorem_axioms = parse_print_axioms_output(combined)
+                if build_ok and sig_kind:
+                    signature_checked = True
+                    sig_ok, signature_mismatches, sig_errs = verify_signatures(
+                        [*lake_runner, "env", "lean"], target, prefix_body, sig_kind, sig_data
+                    )
+                    signature_verified = sig_ok
+                    errors.extend(sig_errs)
         else:
             lean_runner = _resolve_tool_runner("lean", args.lean_bin)
             if lean_runner is None:
@@ -413,27 +594,21 @@ def main(argv: list[str] | None = None) -> int:
                         errors.append(f"LEAN_CHECK_FAILED: {(check_res.stderr or check_res.stdout).strip()[:600]}")
                     else:
                         build_ok = True
-                    if build_ok and args.theorems:
-                        orig = target.read_text(encoding="utf-8", errors="replace")
-                        check_body = orig + "\n" + "\n".join(f"#print axioms {t}" for t in args.theorems) + "\n"
-                        tmp_path = None
-                        try:
-                            with tempfile.NamedTemporaryFile(
-                                suffix=".lean", mode="w", encoding="utf-8", delete=False, dir=str(base_dir)
-                            ) as tf:
-                                tf.write(check_body)
-                                tmp_path = pathlib.Path(tf.name)
-                            ax_res = _run_cmd([*lean_runner, str(tmp_path)], base_dir)
-                            combined = (ax_res.stdout or "") + "\n" + (ax_res.stderr or "")
-                            if ax_res.returncode != 0:
-                                errors.append(f"AXIOM_CHECK_FAILED: {combined.strip()[:600]}")
-                            theorem_axioms = parse_print_axioms_output(combined)
-                        finally:
-                            if tmp_path is not None:
-                                try:
-                                    tmp_path.unlink(missing_ok=True)
-                                except OSError:
-                                    pass
+                    orig = target.read_text(encoding="utf-8", errors="replace")
+                    if build_ok and check_theorems:
+                        check_body = orig + "\n" + "\n".join(f"#print axioms {t}" for t in check_theorems) + "\n"
+                        ax_res = _run_lean_snippet(lean_runner, base_dir, check_body)
+                        combined = (ax_res.stdout or "") + "\n" + (ax_res.stderr or "")
+                        if ax_res.returncode != 0:
+                            errors.append(f"AXIOM_CHECK_FAILED: {combined.strip()[:600]}")
+                        theorem_axioms = parse_print_axioms_output(combined)
+                    if build_ok and sig_kind:
+                        signature_checked = True
+                        sig_ok, signature_mismatches, sig_errs = verify_signatures(
+                            lean_runner, base_dir, orig, sig_kind, sig_data
+                        )
+                        signature_verified = sig_ok
+                        errors.extend(sig_errs)
                 else:
                     build_ok = True
                     for fp in lean_files:
@@ -443,29 +618,23 @@ def main(argv: list[str] | None = None) -> int:
                             errors.append(
                                 f"LEAN_CHECK_FAILED ({fp.name}): {(check_res.stderr or check_res.stdout).strip()[:400]}"
                             )
-                    if build_ok and args.theorems:
-                        joined = "\n\n".join(fp.read_text(encoding="utf-8", errors="replace") for fp in lean_files)
-                        check_body = joined + "\n" + "\n".join(f"#print axioms {t}" for t in args.theorems) + "\n"
-                        tmp_path = None
-                        try:
-                            with tempfile.NamedTemporaryFile(
-                                suffix=".lean", mode="w", encoding="utf-8", delete=False, dir=str(base_dir)
-                            ) as tf:
-                                tf.write(check_body)
-                                tmp_path = pathlib.Path(tf.name)
-                            ax_res = _run_cmd([*lean_runner, str(tmp_path)], base_dir)
-                            combined = (ax_res.stdout or "") + "\n" + (ax_res.stderr or "")
-                            if ax_res.returncode != 0:
-                                errors.append(f"AXIOM_CHECK_FAILED: {combined.strip()[:600]}")
-                            theorem_axioms = parse_print_axioms_output(combined)
-                        finally:
-                            if tmp_path is not None:
-                                try:
-                                    tmp_path.unlink(missing_ok=True)
-                                except OSError:
-                                    pass
+                    joined = "\n\n".join(fp.read_text(encoding="utf-8", errors="replace") for fp in lean_files)
+                    if build_ok and check_theorems:
+                        check_body = joined + "\n" + "\n".join(f"#print axioms {t}" for t in check_theorems) + "\n"
+                        ax_res = _run_lean_snippet(lean_runner, base_dir, check_body)
+                        combined = (ax_res.stdout or "") + "\n" + (ax_res.stderr or "")
+                        if ax_res.returncode != 0:
+                            errors.append(f"AXIOM_CHECK_FAILED: {combined.strip()[:600]}")
+                        theorem_axioms = parse_print_axioms_output(combined)
+                    if build_ok and sig_kind:
+                        signature_checked = True
+                        sig_ok, signature_mismatches, sig_errs = verify_signatures(
+                            lean_runner, base_dir, joined, sig_kind, sig_data
+                        )
+                        signature_verified = sig_ok
+                        errors.extend(sig_errs)
 
-        for thm in args.theorems:
+        for thm in check_theorems:
             if thm not in theorem_axioms:
                 unchecked_theorems.append(thm)
                 errors.append(f"THEOREM_NOT_CHECKED: '{thm}' missing from `#print axioms` output.")
@@ -475,7 +644,12 @@ def main(argv: list[str] | None = None) -> int:
                 forbidden_axioms.append({"theorem": thm, "disallowed": bad, "all_axioms": theorem_axioms[thm]})
                 errors.append(f"FORBIDDEN_AXIOM: '{thm}' uses disallowed axiom(s): {bad}")
 
-    ok = (len(violations) == 0) and (len(errors) == 0) and (build_ok is not False)
+    ok = (
+        (len(violations) == 0)
+        and (len(errors) == 0)
+        and (build_ok is not False)
+        and (signature_verified is not False)
+    )
     report: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
         "verified_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -487,6 +661,9 @@ def main(argv: list[str] | None = None) -> int:
         "compiler_checked": compiler_checked,
         "cold_build": bool(args.cold_build),
         "build_ok": build_ok,
+        "signature_checked": signature_checked,
+        "signature_verified": signature_verified,
+        "signature_mismatches": signature_mismatches,
         "allowed_axioms": sorted(allowed_set),
         "static_violations": violations,
         "theorem_axioms": theorem_axioms,

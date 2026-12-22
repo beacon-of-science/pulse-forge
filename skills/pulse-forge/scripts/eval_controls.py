@@ -6,7 +6,10 @@ for PulseForge (Python 3.10+ stdlib only).
 
 Subcommands:
   - `permutation`: exact tie-aware Mann-Whitney AUROC, binary Macro-F1,
-    optional group-wise Macro-F1, and a two-sided permutation test.
+    optional group-wise Macro-F1, exchangeability degree-of-freedom checks,
+    and a two-sided permutation test.
+  - `compare`: paired same-fold model comparison with single-factor vs
+    multi-factor attribution checks and metric-direction conflict detection.
   - `null-check`: validates Label-Shuffle negative-control AUROC runs using
     a two-sided band around 0.5 and checks for low permutation counts.
   - `collapse-check`: detects constant / near-constant prediction collapse
@@ -18,6 +21,7 @@ from __future__ import annotations
 import argparse
 import collections
 import csv
+from fractions import Fraction
 import json
 import math
 import pathlib
@@ -180,6 +184,114 @@ def _permute_labels(
     return perm
 
 
+def _concise_int(value: int) -> int | dict[str, Any]:
+    if value.bit_length() <= 160:
+        return value
+    return {"log10": round(math.log10(value), 4), "large_count": True}
+
+
+def _analyze_exchange_design(
+    y_true: list[int],
+    groups: list[str] | None,
+    blocks: list[str] | None,
+    perm_mode: str,
+) -> dict[str, Any]:
+    """Compute actual permutation granularity, movable exchange units, and exact p-value lower bound."""
+    if perm_mode == "row" or groups is None:
+        n_pos = sum(y_true)
+        n_neg = len(y_true) - n_pos
+        assignments = math.comb(len(y_true), n_pos) if n_pos > 0 and n_neg > 0 else 1
+        complement = n_pos == n_neg
+        movable = len(y_true) if assignments > 1 else 0
+        floor = Fraction(2 if complement else 1, assignments)
+        return {
+            "perm_granularity": "row",
+            "movable_units": movable,
+            "assignments": assignments,
+            "complement_symmetric": complement,
+            "floor": floor,
+        }
+
+    by_group: dict[str, list[int]] = collections.defaultdict(list)
+    for idx, g in enumerate(groups):
+        by_group[g].append(idx)
+
+    if blocks is not None:
+        assignments = 1
+        movable_groups = 0
+        all_sym = True
+        for idxs in by_group.values():
+            by_block: dict[str, list[int]] = collections.defaultdict(list)
+            for idx in idxs:
+                by_block[blocks[idx]].append(idx)
+            b_keys = sorted(by_block.keys())
+            if len(b_keys) < 2:
+                continue
+            b_labels = [y_true[by_block[bk][0]] for bk in b_keys]
+            n1 = sum(b_labels)
+            n0 = len(b_labels) - n1
+            if n1 == 0 or n0 == 0:
+                continue
+            movable_groups += 1
+            assignments *= math.comb(len(b_keys), n1)
+            if n0 != n1:
+                all_sym = False
+        complement = movable_groups > 0 and all_sym
+        floor = Fraction(2 if complement else 1, assignments)
+        return {
+            "perm_granularity": "group_block",
+            "movable_units": movable_groups,
+            "assignments": assignments,
+            "complement_symmetric": complement,
+            "floor": floor,
+        }
+
+    constant_groups = all(len({y_true[i] for i in idxs}) == 1 for idxs in by_group.values())
+    if constant_groups:
+        g_labels = [y_true[idxs[0]] for idxs in by_group.values()]
+        n_g1 = sum(g_labels)
+        n_g0 = len(g_labels) - n_g1
+        if len(by_group) >= 2 and n_g1 >= 1 and n_g0 >= 1:
+            assignments = math.comb(len(by_group), n_g1)
+            complement = n_g0 == n_g1
+            movable = len(by_group)
+        else:
+            assignments = 1
+            complement = False
+            movable = 0
+        floor = Fraction(2 if complement else 1, assignments)
+        return {
+            "perm_granularity": "whole_group",
+            "movable_units": movable,
+            "assignments": assignments,
+            "complement_symmetric": complement,
+            "floor": floor,
+        }
+
+    assignments = 1
+    movable_groups = 0
+    all_sym = True
+    for idxs in by_group.values():
+        sub_labels = [y_true[i] for i in idxs]
+        n1 = sum(sub_labels)
+        n0 = len(sub_labels) - n1
+        if n1 == 0 or n0 == 0:
+            continue
+        movable_groups += 1
+        assignments *= math.comb(len(idxs), n1)
+        if n0 != n1:
+            all_sym = False
+    complement = movable_groups > 0 and all_sym
+    floor = Fraction(2 if complement else 1, assignments)
+    return {
+        "perm_granularity": "group_row",
+        "movable_units": movable_groups,
+        "assignments": assignments,
+        "complement_symmetric": complement,
+        "floor": floor,
+    }
+
+
 def verify_cross_table_alignment(
     pred_rows: list[dict[str, Any]],
     pred_cols: list[str],
@@ -194,8 +306,10 @@ def verify_cross_table_alignment(
     ref_fold_col: str,
     scores: list[float],
     prob_bounds: bool,
+    skip_ref_group_check: bool = False,
+    extra_check_cols: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Verify strict 1:1 ID, label, group, and fold alignment against a reference table."""
+    """Verify strict 1:1 ID, label, group, fold, and optional extra column alignment against a reference table."""
     if prob_bounds and any(s < 0.0 or s > 1.0 for s in scores):
         raise ValueError("CROSS_TABLE_PROB_OUT_OF_BOUNDS: scores must lie within [0.0, 1.0] when --prob-bounds is set.")
 
@@ -211,15 +325,47 @@ def verify_cross_table_alignment(
 
     req_pred = [id_col, pred_y_col]
     req_ref = [id_col, ref_label_col]
-    eff_ref_group = ref_group_col or (pred_group_col if pred_group_col and pred_group_col in ref_cols else "")
-    if eff_ref_group and pred_group_col:
-        req_pred.append(pred_group_col)
-        req_ref.append(eff_ref_group)
+    checked_columns: list[str] = [id_col, f"{pred_y_col}=={ref_label_col}"]
+    skipped_checks: list[str] = []
+
+    if ref_group_col and not pred_group_col:
+        raise ValueError("CROSS_TABLE_GROUP_FLAG_MISMATCH: --ref-group-col requires --group-col (or --pred-group-col).")
+
+    checked_group = False
+    eff_ref_group = ""
+    if pred_group_col:
+        if skip_ref_group_check:
+            skipped_checks.append("group")
+        else:
+            eff_ref_group = ref_group_col or pred_group_col
+            if eff_ref_group not in ref_cols:
+                raise ValueError(
+                    f"CROSS_TABLE_MISSING_REF_GROUP_COL: '{eff_ref_group}' not found in reference file; "
+                    "pass --ref-group-col to map renamed column (or --skip-ref-group-check to opt out)."
+                )
+            req_pred.append(pred_group_col)
+            req_ref.append(eff_ref_group)
+            checked_group = True
+            checked_columns.append(f"{pred_group_col}=={eff_ref_group}")
+    else:
+        skipped_checks.append("group")
+
+    checked_fold = False
     if ref_fold_col and pred_fold_col:
         req_pred.append(pred_fold_col)
         req_ref.append(ref_fold_col)
+        checked_fold = True
+        checked_columns.append(f"{pred_fold_col}=={ref_fold_col}")
     elif bool(ref_fold_col) != bool(pred_fold_col):
         raise ValueError("CROSS_TABLE_FOLD_FLAG_MISMATCH: specify both --ref-fold-col and --pred-fold-col together.")
+    else:
+        skipped_checks.append("fold")
+
+    extra_cols = [c for c in (extra_check_cols or []) if c]
+    for col in extra_cols:
+        req_pred.append(col)
+        req_ref.append(col)
+        checked_columns.append(f"{col}=={col}")
 
     miss_p = [c for c in req_pred if c not in pred_cols]
     miss_r = [c for c in req_ref if c not in ref_cols]
@@ -254,23 +400,36 @@ def verify_cross_table_alignment(
         ry = parse_binary_label(rr.get(ref_label_col, ""))
         if py != ry:
             raise ValueError(f"CROSS_TABLE_LABEL_MISMATCH: {id_col}={key} pred={py} ref={ry}")
-        if eff_ref_group and pred_group_col:
+        if checked_group:
             pg = str(pr.get(pred_group_col, "")).strip()
             rg = str(rr.get(eff_ref_group, "")).strip()
+            if not pg or not rg:
+                raise ValueError(f"CROSS_TABLE_EMPTY_GROUP: empty group at {id_col}={key} pred='{pg}' ref='{rg}'")
             if pg != rg:
                 raise ValueError(f"CROSS_TABLE_GROUP_MISMATCH: {id_col}={key} pred={pg} ref={rg}")
-        if ref_fold_col and pred_fold_col:
+        if checked_fold:
             pf = str(pr.get(pred_fold_col, "")).strip()
             rf = str(rr.get(ref_fold_col, "")).strip()
+            if not pf or not rf:
+                raise ValueError(f"CROSS_TABLE_EMPTY_FOLD: empty fold at {id_col}={key} pred='{pf}' ref='{rf}'")
             if pf != rf:
                 raise ValueError(f"CROSS_TABLE_FOLD_MISMATCH: {id_col}={key} pred={pf} ref={rf}")
+        for col in extra_cols:
+            pv = str(pr.get(col, "")).strip()
+            rv = str(rr.get(col, "")).strip()
+            if not pv or not rv:
+                raise ValueError(f"CROSS_TABLE_EMPTY_EXTRA_COL: empty '{col}' at {id_col}={key} pred='{pv}' ref='{rv}'")
+            if pv != rv:
+                raise ValueError(f"CROSS_TABLE_EXTRA_COL_MISMATCH: col='{col}' {id_col}={key} pred={pv} ref={rv}")
 
     return {
         "verified": True,
         "reference_file": str(ref_path),
         "matched_rows": len(p_map),
-        "checked_group": bool(eff_ref_group and pred_group_col),
-        "checked_fold": bool(ref_fold_col and pred_fold_col),
+        "checked_group": checked_group,
+        "checked_fold": checked_fold,
+        "checked_columns": checked_columns,
+        "skipped_checks": skipped_checks,
     }
 
 
@@ -293,9 +452,26 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         print(json.dumps({"status": "FAIL", "error": "Input file contains zero rows."}), file=sys.stderr)
         return 1
 
+    eff_group_col = args.group_col or args.pred_group_col
+    if args.group_col and args.pred_group_col and args.group_col != args.pred_group_col:
+        print(
+            json.dumps({"status": "FAIL", "error": "--group-col and --pred-group-col must match when both are provided."}),
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.perm_mode == "auto":
+        eff_perm_mode = "group" if eff_group_col else "row"
+    else:
+        eff_perm_mode = args.perm_mode
+
+    warnings: list[str] = []
+    if eff_group_col and args.perm_mode == "row":
+        warnings.append("ROW_PERMUTATION_IGNORES_GROUP_COL")
+
     required = [args.y_col, args.score_col]
-    if args.group_col:
-        required.append(args.group_col)
+    if eff_group_col:
+        required.append(eff_group_col)
     if args.block_col:
         required.append(args.block_col)
     missing = [c for c in required if c not in cols]
@@ -324,12 +500,14 @@ def cmd_permutation(args: argparse.Namespace) -> int:
                 id_col=args.id_col,
                 pred_y_col=args.y_col,
                 ref_label_col=args.ref_label_col,
-                pred_group_col=args.group_col,
+                pred_group_col=eff_group_col,
                 ref_group_col=args.ref_group_col,
                 pred_fold_col=args.pred_fold_col,
                 ref_fold_col=args.ref_fold_col,
                 scores=scores,
                 prob_bounds=bool(args.prob_bounds),
+                skip_ref_group_check=bool(args.skip_ref_group_check),
+                extra_check_cols=list(args.extra_check_cols or []),
             )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(json.dumps({"status": "FAIL", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
@@ -339,16 +517,16 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         return 1
 
     groups: list[str] | None = None
-    if args.group_col:
-        groups = [str(r.get(args.group_col, "")).strip() for r in rows]
+    if eff_group_col:
+        groups = [str(r.get(eff_group_col, "")).strip() for r in rows]
         if any(not g for g in groups):
-            print(json.dumps({"status": "FAIL", "error": f"Empty value in group column '{args.group_col}'."}), file=sys.stderr)
+            print(json.dumps({"status": "FAIL", "error": f"Empty value in group column '{eff_group_col}'."}), file=sys.stderr)
             return 1
 
     blocks: list[str] | None = None
     if args.block_col:
-        if args.perm_mode != "group" or groups is None:
-            print(json.dumps({"status": "FAIL", "error": "--block-col requires --perm-mode group and --group-col."}), file=sys.stderr)
+        if eff_perm_mode != "group" or groups is None:
+            print(json.dumps({"status": "FAIL", "error": "--block-col requires group permutation mode and --group-col."}), file=sys.stderr)
             return 1
         blocks = [str(r.get(args.block_col, "")).strip() for r in rows]
         if any(not b for b in blocks):
@@ -368,6 +546,41 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         print(json.dumps({"status": "FAIL", "error": str(exc)}), file=sys.stderr)
         return 1
 
+    if eff_perm_mode == "group" and groups is None:
+        print(json.dumps({"status": "FAIL", "error": "--perm-mode group requires --group-col."}), file=sys.stderr)
+        return 1
+
+    design = _analyze_exchange_design(y_true, groups, blocks, eff_perm_mode)
+    perm_granularity = design["perm_granularity"]
+    movable_units = design["movable_units"]
+    assignments = design["assignments"]
+    floor: Fraction = design["floor"]
+
+    if movable_units == 0 or assignments <= 1:
+        err_out: dict[str, Any] = {
+            "command": "permutation",
+            "status": "INVALID_DESIGN",
+            "significant": False,
+            "perm_mode": eff_perm_mode,
+            "perm_granularity": perm_granularity,
+            "movable_units": movable_units,
+            "theoretical_configurations": _concise_int(assignments),
+            "p_two_sided": None,
+            "null_mean": round(obs_auroc, 6),
+            "null_std": 0.0,
+            "obs_auroc": round(obs_auroc, 6),
+            "error": "INVALID_PERMUTATION_DESIGN: zero movable exchange units under declared group/block constraints.",
+        }
+        if cross_table_info is not None:
+            err_out["cross_table"] = cross_table_info
+        print(json.dumps(err_out, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+    exact_floor_float = float(floor) if floor.denominator.bit_length() <= 1000 else None
+    p_below_alpha_possible = floor < Fraction(str(args.alpha))
+    if not p_below_alpha_possible:
+        warnings.append("EXACT_P_FLOOR_AT_OR_ABOVE_ALPHA")
+
     y_pred = [1 if s >= args.threshold else 0 for s in scores]
     macro_f1 = compute_macro_f1(y_true, y_pred)
 
@@ -382,16 +595,24 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         ]
         group_macro_f1 = sum(gf1s) / len(gf1s)
 
-    if args.perm_mode == "group" and groups is None:
-        print(json.dumps({"status": "FAIL", "error": "--perm-mode group requires --group-col."}), file=sys.stderr)
-        return 1
-
     rng = random.Random(args.seed)
     null_aurocs: list[float] = []
     obs_dev = abs(obs_auroc - 0.5)
     extreme_count = 0
+    seen_configs: set[tuple[int, ...]] = set()
+    y_orig_tuple = tuple(y_true)
+    unchanged_count = 0
+    track_configs = len(y_true) <= 4096
+
     for _ in range(args.n_perms):
-        yp = _permute_labels(y_true, groups, blocks, args.perm_mode, rng)
+        yp = _permute_labels(y_true, groups, blocks, eff_perm_mode, rng)
+        if track_configs:
+            t_yp = tuple(yp)
+            seen_configs.add(t_yp)
+            if t_yp == y_orig_tuple:
+                unchanged_count += 1
+        elif yp == y_true:
+            unchanged_count += 1
         pa = compute_auroc(yp, scores)
         null_aurocs.append(pa)
         if abs(pa - 0.5) >= obs_dev - 1e-12:
@@ -412,7 +633,6 @@ def cmd_permutation(args: argparse.Namespace) -> int:
     else:
         status = "NOT_SIGNIFICANT"
 
-    perm_granularity = "row" if args.perm_mode == "row" else ("group_block" if blocks is not None else "group_row")
     out: dict[str, Any] = {
         "command": "permutation",
         "status": status,
@@ -422,9 +642,15 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         "n_samples": len(y_true),
         "n_pos": sum(y_true),
         "n_neg": len(y_true) - sum(y_true),
-        "perm_mode": args.perm_mode,
+        "perm_mode": eff_perm_mode,
         "perm_granularity": perm_granularity,
         "block_col": args.block_col or None,
+        "movable_units": movable_units,
+        "theoretical_configurations": _concise_int(assignments),
+        "exact_p_lower_bound": round(exact_floor_float, 8) if exact_floor_float is not None else None,
+        "p_below_alpha_possible": p_below_alpha_possible,
+        "unique_sampled_configurations": len(seen_configs) if track_configs else None,
+        "unchanged_perm_count": unchanged_count,
         "n_perms": args.n_perms,
         "seed": args.seed,
         "alpha": args.alpha,
@@ -438,6 +664,7 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         "null_std": round(null_std, 6),
         "null_q025": round(quantile_linear(null_sorted, 0.025), 6),
         "null_q975": round(quantile_linear(null_sorted, 0.975), 6),
+        "warnings": warnings,
         "interpretation_note": (
             "Permutes labels against fixed prediction scores; tests score-label alignment in either "
             "direction, not full-pipeline refit significance (run refit label-shuffle / "
@@ -446,6 +673,176 @@ def cmd_permutation(args: argparse.Namespace) -> int:
     }
     if cross_table_info is not None:
         out["cross_table"] = cross_table_info
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    """Paired same-fold comparison between candidate and baseline prediction tables."""
+    cand_path = pathlib.Path(args.candidate_file).resolve()
+    base_path = pathlib.Path(args.baseline_file).resolve()
+    for label, pth in (("candidate", cand_path), ("baseline", base_path)):
+        if not pth.is_file():
+            print(json.dumps({"status": "FAIL", "error": f"{label} file not found: {pth}"}), file=sys.stderr)
+            return 1
+
+    try:
+        cand_rows, cand_cols = load_records(cand_path)
+        base_rows, base_cols = load_records(base_path)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(json.dumps({"status": "FAIL", "error": str(exc)}), file=sys.stderr)
+        return 1
+
+    if not cand_rows or not base_rows:
+        print(json.dumps({"status": "FAIL", "error": "Candidate and baseline files must be non-empty."}), file=sys.stderr)
+        return 1
+
+    req_cand = [args.id_col, args.y_col, args.score_col]
+    req_base = [args.id_col, args.y_col, args.baseline_score_col]
+    if args.fold_col:
+        req_cand.append(args.fold_col)
+        req_base.append(args.fold_col)
+    if args.group_col:
+        req_cand.append(args.group_col)
+        req_base.append(args.group_col)
+
+    miss_c = [c for c in req_cand if c not in cand_cols]
+    miss_b = [c for c in req_base if c not in base_cols]
+    if miss_c:
+        print(json.dumps({"status": "FAIL", "error": f"Missing candidate column(s): {miss_c}"}), file=sys.stderr)
+        return 1
+    if miss_b:
+        print(json.dumps({"status": "FAIL", "error": f"Missing baseline column(s): {miss_b}"}), file=sys.stderr)
+        return 1
+
+    def _index_unique(rows: list[dict[str, Any]], tag: str) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for idx, r in enumerate(rows, start=1):
+            key = str(r.get(args.id_col, "")).strip()
+            if not key:
+                raise ValueError(f"COMPARE_EMPTY_ID: empty '{args.id_col}' in {tag} row {idx}.")
+            if key in out:
+                raise ValueError(f"COMPARE_DUPLICATE_ID: duplicate '{args.id_col}={key}' in {tag}.")
+            out[key] = r
+        return out
+
+    try:
+        c_map = _index_unique(cand_rows, "candidate")
+        b_map = _index_unique(base_rows, "baseline")
+        if set(c_map.keys()) != set(b_map.keys()):
+            raise ValueError("COMPARE_ID_MISMATCH: candidate and baseline ID sets differ.")
+
+        y_true: list[int] = []
+        s_cand: list[float] = []
+        s_base: list[float] = []
+        folds: list[str] = []
+
+        for key in sorted(c_map.keys()):
+            cr, br = c_map[key], b_map[key]
+            yc = parse_binary_label(cr.get(args.y_col, ""))
+            yb = parse_binary_label(br.get(args.y_col, ""))
+            if yc != yb:
+                raise ValueError(f"COMPARE_LABEL_MISMATCH at {args.id_col}={key}: cand={yc} base={yb}")
+            sc = float(str(cr.get(args.score_col, "")).strip())
+            sb = float(str(br.get(args.baseline_score_col, "")).strip())
+            if not (math.isfinite(sc) and math.isfinite(sb)):
+                raise ValueError(f"COMPARE_NONFINITE_SCORE at {args.id_col}={key}.")
+            if args.group_col:
+                gc = str(cr.get(args.group_col, "")).strip()
+                gb = str(br.get(args.group_col, "")).strip()
+                if not gc or not gb:
+                    raise ValueError(f"COMPARE_EMPTY_GROUP at {args.id_col}={key}.")
+                if gc != gb:
+                    raise ValueError(f"COMPARE_GROUP_MISMATCH at {args.id_col}={key}: cand={gc} base={gb}")
+            if args.fold_col:
+                fc = str(cr.get(args.fold_col, "")).strip()
+                fb = str(br.get(args.fold_col, "")).strip()
+                if not fc or not fb:
+                    raise ValueError(f"COMPARE_EMPTY_FOLD at {args.id_col}={key}.")
+                if fc != fb:
+                    raise ValueError(f"COMPARE_FOLD_MISMATCH at {args.id_col}={key}: cand={fc} base={fb}")
+                folds.append(fc)
+            y_true.append(yc)
+            s_cand.append(sc)
+            s_base.append(sb)
+
+        cand_auc = compute_auroc(y_true, s_cand)
+        base_auc = compute_auroc(y_true, s_base)
+    except ValueError as exc:
+        print(json.dumps({"status": "FAIL", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+    cand_f1 = compute_macro_f1(y_true, [1 if s >= args.threshold else 0 for s in s_cand])
+    base_f1 = compute_macro_f1(y_true, [1 if s >= args.threshold else 0 for s in s_base])
+    delta_auc = cand_auc - base_auc
+    delta_f1 = cand_f1 - base_f1
+
+    warnings: list[str] = []
+    if (delta_auc > 1e-12 and delta_f1 < -1e-12) or (delta_auc < -1e-12 and delta_f1 > 1e-12):
+        warnings.append("METRIC_DIRECTION_CONFLICT")
+
+    fold_deltas: list[dict[str, Any]] = []
+    wins = ties = losses = 0
+    if args.fold_col:
+        by_fold: dict[str, list[int]] = collections.defaultdict(list)
+        for idx, fk in enumerate(folds):
+            by_fold[fk].append(idx)
+        for fk in sorted(by_fold.keys()):
+            idxs = by_fold[fk]
+            fy = [y_true[i] for i in idxs]
+            if len(set(fy)) < 2:
+                fold_deltas.append({"fold": fk, "n": len(idxs), "skipped": "SINGLE_CLASS_FOLD"})
+                continue
+            fc_auc = compute_auroc(fy, [s_cand[i] for i in idxs])
+            fb_auc = compute_auroc(fy, [s_base[i] for i in idxs])
+            d_auc = fc_auc - fb_auc
+            if d_auc > 1e-12:
+                wins += 1
+            elif d_auc < -1e-12:
+                losses += 1
+            else:
+                ties += 1
+            fold_deltas.append(
+                {
+                    "fold": fk,
+                    "n": len(idxs),
+                    "candidate_auroc": round(fc_auc, 6),
+                    "baseline_auroc": round(fb_auc, 6),
+                    "delta_auroc": round(d_auc, 6),
+                }
+            )
+
+    factors = [f.strip() for f in (args.changed_factors or []) if f.strip()]
+    required_ablations: list[str] = []
+    if len(factors) == 0:
+        attribution_status = "UNDECLARED_FACTORS"
+    elif len(factors) == 1:
+        attribution_status = "SINGLE_FACTOR"
+    else:
+        attribution_status = "CONFOUNDED_MULTI_FACTOR"
+        warnings.append("MULTI_FACTOR_CHANGE_REQUIRES_ABLATION")
+        for f in factors:
+            required_ablations.append(f"baseline + {f}")
+            required_ablations.append(f"candidate - {f}")
+
+    out: dict[str, Any] = {
+        "command": "compare",
+        "status": "PASS",
+        "matched_rows": len(y_true),
+        "threshold": args.threshold,
+        "candidate": {"file": str(cand_path), "auroc": round(cand_auc, 6), "macro_f1": round(cand_f1, 6)},
+        "baseline": {"file": str(base_path), "auroc": round(base_auc, 6), "macro_f1": round(base_f1, 6)},
+        "delta_auroc": round(delta_auc, 6),
+        "delta_macro_f1": round(delta_f1, 6),
+        "fold_auroc_wins": wins if args.fold_col else None,
+        "fold_auroc_ties": ties if args.fold_col else None,
+        "fold_auroc_losses": losses if args.fold_col else None,
+        "fold_deltas": fold_deltas,
+        "changed_factors": factors,
+        "attribution_status": attribution_status,
+        "required_ablations": required_ablations,
+        "warnings": warnings,
+    }
     print(json.dumps(out, ensure_ascii=False))
     return 0
 
@@ -607,15 +1004,30 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--threshold", type=float, default=0.5)
     pp.add_argument("--n-perms", type=int, default=200)
     pp.add_argument("--seed", type=int, default=42)
-    pp.add_argument("--perm-mode", choices=("row", "group"), default="row")
+    pp.add_argument("--perm-mode", choices=("auto", "row", "group"), default="auto", help="Defaults to 'group' when --group-col is given, else 'row'.")
     pp.add_argument("--alpha", type=float, default=0.05)
     pp.add_argument("--reference-file", default="", help="Optional reference split/feature table to enforce strict 1:1 ID/label/group/fold alignment.")
     pp.add_argument("--id-col", default="", help="Primary key column used with --reference-file.")
     pp.add_argument("--ref-label-col", default="label", help="Label column name in --reference-file.")
-    pp.add_argument("--ref-group-col", default="", help="Group column name in --reference-file (defaults to --group-col if present).")
+    pp.add_argument("--pred-group-col", default="", help="Alias for --group-col used in cross-table alignment.")
+    pp.add_argument("--ref-group-col", default="", help="Group column name in --reference-file (defaults to --group-col).")
+    pp.add_argument("--skip-ref-group-check", action="store_true", help="Explicitly skip checking group column in --reference-file.")
+    pp.add_argument("--extra-check-cols", nargs="*", default=[], help="Additional shared column names to match non-empty and exact across tables.")
     pp.add_argument("--pred-fold-col", default="", help="Fold column name in predictions table for cross-table check.")
     pp.add_argument("--ref-fold-col", default="", help="Fold column name in --reference-file for cross-table check.")
     pp.add_argument("--prob-bounds", action="store_true", help="Enforce 0.0 <= score <= 1.0 bounds.")
+
+    pm = sub.add_parser("compare", help="Compare candidate vs baseline predictions on identical rows/folds with attribution checks.")
+    pm.add_argument("candidate_file", help="Candidate prediction CSV/TSV/JSON.")
+    pm.add_argument("--baseline-file", required=True, help="Baseline prediction CSV/TSV/JSON.")
+    pm.add_argument("--id-col", required=True, help="Unique sample primary key column.")
+    pm.add_argument("--y-col", default="y_true")
+    pm.add_argument("--score-col", default="y_score")
+    pm.add_argument("--baseline-score-col", default="y_score")
+    pm.add_argument("--fold-col", default="")
+    pm.add_argument("--group-col", default="")
+    pm.add_argument("--threshold", type=float, default=0.5)
+    pm.add_argument("--changed-factors", nargs="*", default=[], help="List of factors changed between baseline and candidate.")
 
     pn = sub.add_parser("null-check", help="Validate Label-Shuffle AUROC runs with a two-sided band around 0.5.")
     pn.add_argument("--scores", type=float, nargs="+", default=[])
@@ -641,6 +1053,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "permutation":
         return cmd_permutation(args)
+    if args.command == "compare":
+        return cmd_compare(args)
     if args.command == "null-check":
         return cmd_null_check(args)
     return cmd_collapse_check(args)

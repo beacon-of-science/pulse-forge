@@ -25,6 +25,7 @@ import csv
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import pathlib
 import stat
@@ -102,6 +103,179 @@ def parse_time_value(raw: Any) -> tuple[str, float]:
     return "iso8601", parsed.timestamp()
 
 
+def validate_time_intervals(
+    rows_by_bucket: dict[str, list[dict[str, Any]]],
+    ordered_keys: list[str],
+    *,
+    time_col: str,
+    time_end_col: str = "",
+    time_source_col: str = "",
+    embargo: float = 0.0,
+    enforce_order: bool = True,
+    errors: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Validate point timestamps or half-open intervals [start, end) with optional source grouping and embargo."""
+    if not math.isfinite(embargo) or embargo < 0.0:
+        errors.append(f"INVALID_EMBARGO: --embargo must be finite and >= 0, got {embargo}.")
+        return {}
+
+    use_interval = bool(time_end_col)
+    use_advanced = use_interval or bool(time_source_col) or embargo > 0.0
+
+    # Parse all timestamps/intervals per bucket and per source
+    time_vals: dict[str, list[float]] = collections.defaultdict(list)
+    time_raw_bounds: dict[str, dict[str, Any]] = {}
+    time_kinds: set[str] = set()
+    parsed_by_source: dict[str, dict[str, list[tuple[float, float, str, str, int]]]] = collections.defaultdict(
+        lambda: collections.defaultdict(list)
+    )
+    all_windows_by_source: dict[str, list[tuple[float, float, str, str, str, int]]] = collections.defaultdict(list)
+
+    for key in ordered_keys:
+        for idx, row in enumerate(rows_by_bucket.get(key, []), start=1):
+            raw_s = row.get(time_col, "")
+            try:
+                kind_s, t_start = parse_time_value(raw_s)
+                if not math.isfinite(t_start):
+                    raise ValueError("Time start must be finite.")
+                time_kinds.add(kind_s)
+            except ValueError as exc:
+                errors.append(f"Invalid time value '{raw_s}' in bucket '{key}' row {idx}: {exc}")
+                continue
+
+            raw_s_str = str(raw_s).strip()
+            t_end = t_start
+            raw_e_str = raw_s_str
+            if use_interval:
+                raw_e = row.get(time_end_col, "")
+                try:
+                    kind_e, t_end = parse_time_value(raw_e)
+                    if not math.isfinite(t_end):
+                        raise ValueError("Time end must be finite.")
+                    time_kinds.add(kind_e)
+                except ValueError as exc:
+                    errors.append(f"Invalid time end value '{raw_e}' in bucket '{key}' row {idx}: {exc}")
+                    continue
+                raw_e_str = str(raw_e).strip()
+                if not (t_start < t_end):
+                    errors.append(
+                        f"INVALID_TIME_WINDOW in bucket '{key}' row {idx}: start={raw_s_str} must be < end={raw_e_str}."
+                    )
+                    continue
+
+            src = "__global__"
+            if time_source_col:
+                src = str(row.get(time_source_col, "")).strip()
+                if not src:
+                    errors.append(
+                        f"Empty value in time source column '{time_source_col}' in bucket '{key}' row {idx}."
+                    )
+                    continue
+
+            time_vals[key].append(t_start)
+            if use_interval:
+                time_vals[key].append(t_end)
+            cur = time_raw_bounds.get(key)
+            if cur is None:
+                time_raw_bounds[key] = {
+                    "min_raw": raw_s_str,
+                    "max_raw": raw_e_str,
+                    "_min": t_start,
+                    "_max": t_end,
+                }
+            else:
+                if t_start < cur["_min"]:
+                    cur["_min"] = t_start
+                    cur["min_raw"] = raw_s_str
+                if t_end > cur["_max"]:
+                    cur["_max"] = t_end
+                    cur["max_raw"] = raw_e_str
+
+            parsed_by_source[src][key].append((t_start, t_end, raw_s_str, raw_e_str, idx))
+            all_windows_by_source[src].append((t_start, t_end, key, raw_s_str, raw_e_str, idx))
+
+    if len(time_kinds) > 1:
+        errors.append(f"Mixed time formats in '{time_col}'" + (f"/'{time_end_col}'" if use_interval else "") + f": {sorted(time_kinds)}")
+
+    time_ranges: dict[str, dict[str, Any]] = {}
+    for key in ordered_keys:
+        vals = time_vals.get(key, [])
+        if vals:
+            b = time_raw_bounds[key]
+            time_ranges[key] = {
+                "min": b["min_raw"],
+                "max": b["max_raw"],
+                "min_num": min(vals),
+                "max_num": max(vals),
+            }
+
+    if enforce_order:
+        if not use_advanced:
+            # Original strict point-time ordering behavior
+            for i in range(len(ordered_keys) - 1):
+                earlier, later = ordered_keys[i], ordered_keys[i + 1]
+                if earlier in time_ranges and later in time_ranges:
+                    max_e = time_ranges[earlier]["max_num"]
+                    min_l = time_ranges[later]["min_num"]
+                    if not (max_e < min_l):
+                        errors.append(
+                            f"TIME_LEAKAGE on '{time_col}': max({earlier})={time_ranges[earlier]['max']} "
+                            f"is not strictly earlier than min({later})={time_ranges[later]['min']}"
+                        )
+        else:
+            for src in sorted(parsed_by_source.keys()):
+                src_buckets = parsed_by_source[src]
+                present = [k for k in ordered_keys if k in src_buckets]
+                src_tag = f" (source={src})" if time_source_col else ""
+                for earlier, later in zip(present, present[1:]):
+                    max_e_item = max(src_buckets[earlier], key=lambda it: it[1])
+                    min_l_item = min(src_buckets[later], key=lambda it: it[0])
+                    max_e, max_e_raw = max_e_item[1], max_e_item[3]
+                    min_l, min_l_raw = min_l_item[0], min_l_item[2]
+                    if use_interval or embargo > 0.0:
+                        if min_l - max_e < embargo - 1e-12:
+                            errors.append(
+                                f"TIME_LEAKAGE on [{time_col}, {time_end_col or time_col}){src_tag}: "
+                                f"max({earlier}.end)={max_e_raw}, min({later}.start)={min_l_raw}, "
+                                f"gap={min_l - max_e:g} < embargo={embargo:g}"
+                            )
+                    else:
+                        if not (max_e < min_l):
+                            errors.append(
+                                f"TIME_LEAKAGE on '{time_col}'{src_tag}: max({earlier})={max_e_raw} "
+                                f"is not strictly earlier than min({later})={min_l_raw}"
+                            )
+    elif use_interval:
+        # Unordered multi-fold CV with intervals: reject cross-fold overlapping windows within same source.
+        for src in sorted(all_windows_by_source.keys()):
+            wins = sorted(all_windows_by_source[src], key=lambda it: (it[0], it[1]))
+            src_tag = f" (source={src})" if time_source_col else ""
+            # Compare overlapping pairs across different folds
+            active: list[tuple[float, float, str, str, str, int]] = []
+            reported = 0
+            for item in wins:
+                t_s, t_e, key, raw_s_str, raw_e_str, _idx = item
+                # Prune items that end strictly before t_s - embargo
+                active = [a for a in active if a[1] + embargo > t_s + 1e-12]
+                for a in active:
+                    if a[2] != key:
+                        gap_val = max(a[0], t_s) - min(a[1], t_e)
+                        if gap_val < embargo - 1e-12:
+                            errors.append(
+                                f"TIME_LEAKAGE: cross-fold window overlap{src_tag} between "
+                                f"fold '{a[2]}' [{a[3]}, {a[4]}) and fold '{key}' [{raw_s_str}, {raw_e_str}) "
+                                f"(gap={gap_val:g} < embargo={embargo:g})"
+                            )
+                            reported += 1
+                            if reported >= 10:
+                                break
+                if reported >= 10:
+                    break
+                active.append(item)
+
+    return time_ranges
+
+
 def validate_splits(
     rows: list[dict[str, Any]],
     columns: list[str],
@@ -109,6 +283,9 @@ def validate_splits(
     id_col: str = "",
     group_col: str = "",
     time_col: str = "",
+    time_end_col: str = "",
+    time_source_col: str = "",
+    embargo: float = 0.0,
     label_col: str = "",
     train_name: str = "train",
     val_name: str = "val",
@@ -119,8 +296,12 @@ def validate_splits(
         errors.append("Split file contains zero rows.")
         return errors, {}
 
+    if (time_end_col or time_source_col or embargo > 0.0) and not time_col:
+        errors.append("--time-end-col, --time-source-col, and --embargo require --time-col.")
+        return errors, {}
+
     required = [split_col]
-    for opt in (id_col, group_col, time_col, label_col):
+    for opt in (id_col, group_col, time_col, time_end_col, time_source_col, label_col):
         if opt:
             required.append(opt)
     missing_cols = [c for c in required if c not in columns]
@@ -135,9 +316,7 @@ def validate_splits(
     dup_ids_within: list[str] = []
     group_sets: dict[str, set[str]] = collections.defaultdict(set)
     label_dist: dict[str, dict[str, int]] = collections.defaultdict(lambda: collections.Counter())
-    time_vals: dict[str, list[float]] = collections.defaultdict(list)
-    time_raw_bounds: dict[str, dict[str, str]] = {}
-    time_kinds: set[str] = set()
+    rows_by_split: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     unknown_splits: set[str] = set()
 
     for idx, row in enumerate(rows, start=1):
@@ -146,6 +325,7 @@ def validate_splits(
             errors.append(f"Row {idx} has empty split value in column '{split_col}'.")
             continue
         split_counts[sp] += 1
+        rows_by_split[sp].append(row)
         if sp not in valid_names:
             unknown_splits.add(sp)
 
@@ -169,26 +349,6 @@ def validate_splits(
         if label_col:
             lbl = str(row.get(label_col, "")).strip()
             label_dist[sp][lbl] += 1
-
-        if time_col:
-            raw_t = row.get(time_col, "")
-            try:
-                kind, t_num = parse_time_value(raw_t)
-                time_kinds.add(kind)
-                time_vals[sp].append(t_num)
-                raw_s = str(raw_t).strip()
-                cur = time_raw_bounds.get(sp)
-                if cur is None:
-                    time_raw_bounds[sp] = {"min_raw": raw_s, "max_raw": raw_s, "_min": t_num, "_max": t_num}  # type: ignore[assignment]
-                else:
-                    if t_num < cur["_min"]:  # type: ignore[operator]
-                        cur["_min"] = t_num  # type: ignore[assignment]
-                        cur["min_raw"] = raw_s
-                    if t_num > cur["_max"]:  # type: ignore[operator]
-                        cur["_max"] = t_num  # type: ignore[assignment]
-                        cur["max_raw"] = raw_s
-            except ValueError as exc:
-                errors.append(f"Row {idx} invalid time value '{raw_t}': {exc}")
 
     if unknown_splits:
         errors.append(
@@ -228,28 +388,16 @@ def validate_splits(
 
     time_ranges: dict[str, dict[str, Any]] = {}
     if time_col:
-        if len(time_kinds) > 1:
-            errors.append(f"Mixed time formats in '{time_col}': {sorted(time_kinds)}")
-        for sp in ordered_present:
-            vals = time_vals.get(sp, [])
-            if vals:
-                b = time_raw_bounds[sp]
-                time_ranges[sp] = {
-                    "min": b["min_raw"],
-                    "max": b["max_raw"],
-                    "min_num": min(vals),
-                    "max_num": max(vals),
-                }
-        for i in range(len(ordered_present) - 1):
-            earlier, later = ordered_present[i], ordered_present[i + 1]
-            if earlier in time_ranges and later in time_ranges:
-                max_e = time_ranges[earlier]["max_num"]
-                min_l = time_ranges[later]["min_num"]
-                if not (max_e < min_l):
-                    errors.append(
-                        f"TIME_LEAKAGE on '{time_col}': max({earlier})={time_ranges[earlier]['max']} "
-                        f"is not strictly earlier than min({later})={time_ranges[later]['min']}"
-                    )
+        time_ranges = validate_time_intervals(
+            rows_by_split,
+            ordered_present,
+            time_col=time_col,
+            time_end_col=time_end_col,
+            time_source_col=time_source_col,
+            embargo=embargo,
+            enforce_order=True,
+            errors=errors,
+        )
 
     stats: dict[str, Any] = {
         "row_count": len(rows),
@@ -340,6 +488,9 @@ def validate_explicit_folds(
     id_col: str = "",
     group_col: str = "",
     time_col: str = "",
+    time_end_col: str = "",
+    time_source_col: str = "",
+    embargo: float = 0.0,
     label_col: str = "",
     train_name: str = "train",
     val_name: str = "val",
@@ -350,8 +501,12 @@ def validate_explicit_folds(
         errors.append("Split file contains zero rows.")
         return errors, {}
 
+    if (time_end_col or time_source_col or embargo > 0.0) and not time_col:
+        errors.append("--time-end-col, --time-source-col, and --embargo require --time-col.")
+        return errors, {}
+
     required = [fold_col, split_col]
-    for opt in (id_col, group_col, time_col, label_col):
+    for opt in (id_col, group_col, time_col, time_end_col, time_source_col, label_col):
         if opt:
             required.append(opt)
     missing_cols = [c for c in required if c not in columns]
@@ -383,6 +538,9 @@ def validate_explicit_folds(
             id_col=id_col,
             group_col=group_col,
             time_col=time_col,
+            time_end_col=time_end_col,
+            time_source_col=time_source_col,
+            embargo=embargo,
             label_col=label_col,
             train_name=train_name,
             val_name=val_name,
@@ -417,6 +575,9 @@ def validate_fold_assignment(
     id_col: str = "",
     group_col: str = "",
     time_col: str = "",
+    time_end_col: str = "",
+    time_source_col: str = "",
+    embargo: float = 0.0,
     label_col: str = "",
     ordered_folds: bool = False,
 ) -> tuple[list[str], dict[str, Any]]:
@@ -426,8 +587,12 @@ def validate_fold_assignment(
         errors.append("Split file contains zero rows.")
         return errors, {}
 
+    if (time_end_col or time_source_col or embargo > 0.0) and not time_col:
+        errors.append("--time-end-col, --time-source-col, and --embargo require --time-col.")
+        return errors, {}
+
     required = [fold_col]
-    for opt in (id_col, group_col, time_col, label_col):
+    for opt in (id_col, group_col, time_col, time_end_col, time_source_col, label_col):
         if opt:
             required.append(opt)
     missing_cols = [c for c in required if c not in columns]
@@ -501,10 +666,13 @@ def validate_fold_assignment(
 
     time_ranges: dict[str, dict[str, Any]] = {}
     if time_col:
-        time_ranges = _validate_time_column(
+        time_ranges = validate_time_intervals(
             rows_by_bucket=by_fold,
             ordered_keys=fold_order,
             time_col=time_col,
+            time_end_col=time_end_col,
+            time_source_col=time_source_col,
+            embargo=embargo,
             enforce_order=ordered_folds,
             errors=errors,
         )
@@ -558,6 +726,9 @@ def dispatch_validate(
     id_col: str = "",
     group_col: str = "",
     time_col: str = "",
+    time_end_col: str = "",
+    time_source_col: str = "",
+    embargo: float = 0.0,
     label_col: str = "",
     train_name: str = "train",
     val_name: str = "val",
@@ -571,6 +742,9 @@ def dispatch_validate(
             id_col=id_col,
             group_col=group_col,
             time_col=time_col,
+            time_end_col=time_end_col,
+            time_source_col=time_source_col,
+            embargo=embargo,
             label_col=label_col,
             train_name=train_name,
             val_name=val_name,
@@ -594,6 +768,9 @@ def dispatch_validate(
             id_col=id_col,
             group_col=group_col,
             time_col=time_col,
+            time_end_col=time_end_col,
+            time_source_col=time_source_col,
+            embargo=embargo,
             label_col=label_col,
             train_name=train_name,
             val_name=val_name,
@@ -606,6 +783,9 @@ def dispatch_validate(
         id_col=id_col,
         group_col=group_col,
         time_col=time_col,
+        time_end_col=time_end_col,
+        time_source_col=time_source_col,
+        embargo=embargo,
         label_col=label_col,
         ordered_folds=ordered_folds,
     )
@@ -628,6 +808,9 @@ def cmd_seal(args: argparse.Namespace) -> int:
         id_col=args.id_col,
         group_col=args.group_col,
         time_col=args.time_col,
+        time_end_col=args.time_end_col,
+        time_source_col=args.time_source_col,
+        embargo=float(args.embargo),
         label_col=args.label_col,
         train_name=args.train_name,
         val_name=args.val_name,
@@ -652,6 +835,12 @@ def cmd_seal(args: argparse.Namespace) -> int:
         "val_name": args.val_name,
         "test_name": args.test_name,
     }
+    if args.time_end_col:
+        config["time_end_col"] = args.time_end_col
+    if args.time_source_col:
+        config["time_source_col"] = args.time_source_col
+    if float(args.embargo) > 0.0:
+        config["embargo"] = float(args.embargo)
     file_bytes = target.stat().st_size
     file_sha = sha256_file(target)
     root_hash = _anchor.compute_split_root_hash(file_sha, file_bytes, config)
@@ -803,6 +992,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         id_col=cfg.get("id_col", ""),
         group_col=cfg.get("group_col", ""),
         time_col=cfg.get("time_col", ""),
+        time_end_col=cfg.get("time_end_col", ""),
+        time_source_col=cfg.get("time_source_col", ""),
+        embargo=float(cfg.get("embargo", 0.0)),
         label_col=cfg.get("label_col", ""),
         train_name=cfg.get("train_name", "train"),
         val_name=cfg.get("val_name", "val"),
@@ -840,7 +1032,10 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--ordered-folds", action="store_true", help="In fold_assignment mode with --time-col, enforce strict chronological order across folds.")
     ps.add_argument("--id-col", default="", help="Optional unique sample ID column to verify disjointness.")
     ps.add_argument("--group-col", default="", help="Optional group column (subject_id, scaffold_id, cluster_id, device_id, ...).")
-    ps.add_argument("--time-col", default="", help="Optional timestamp/date column to enforce strict forward ordering.")
+    ps.add_argument("--time-col", default="", help="Optional timestamp/date column (or window start column when paired with --time-end-col).")
+    ps.add_argument("--time-end-col", default="", help="Optional window end column for half-open [start, end) overlap verification.")
+    ps.add_argument("--time-source-col", default="", help="Optional recording/session column; checks time order and overlap independently per source.")
+    ps.add_argument("--embargo", type=float, default=0.0, help="Optional minimum non-negative gap required between adjacent splits or overlapping folds.")
     ps.add_argument("--label-col", default="", help="Optional target label column for distribution recording.")
     ps.add_argument("--train-name", default="train")
     ps.add_argument("--val-name", default="val")

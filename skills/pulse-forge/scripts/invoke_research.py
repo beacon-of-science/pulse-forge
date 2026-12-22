@@ -25,6 +25,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import uuid
@@ -111,7 +112,13 @@ def verify_sealed_oracle(
         sys.exit(3)
 
 
-def resolve_work_dir(args: argparse.Namespace, lab_root: pathlib.Path, is_resume: bool) -> pathlib.Path:
+def plan_work_dir(
+    args: argparse.Namespace,
+    lab_root: pathlib.Path,
+    is_resume: bool,
+) -> tuple[pathlib.Path, list[pathlib.Path]]:
+    """Validate crystal files and compute target work_dir without mutating the filesystem."""
+    resolved_crystals: list[pathlib.Path] = []
     if args.role == "spark":
         if not is_resume:
             crystal_files = args.crystal_files or []
@@ -121,7 +128,6 @@ def resolve_work_dir(args: argparse.Namespace, lab_root: pathlib.Path, is_resume
                     file=sys.stderr,
                 )
                 sys.exit(1)
-            resolved_crystals = []
             for cf in crystal_files:
                 p = pathlib.Path(cf)
                 if not p.is_file():
@@ -134,10 +140,7 @@ def resolve_work_dir(args: argparse.Namespace, lab_root: pathlib.Path, is_resume
             else:
                 ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
                 work_dir = lab_root / "_sparks" / f"spark_{ts}_{args.tag}"
-            work_dir.mkdir(parents=True, exist_ok=True)
-            for src in resolved_crystals:
-                shutil.copy2(src, work_dir / src.name)
-            return work_dir.resolve()
+            return work_dir.resolve(), resolved_crystals
 
         if not args.work_dir:
             print(
@@ -145,15 +148,13 @@ def resolve_work_dir(args: argparse.Namespace, lab_root: pathlib.Path, is_resume
                 file=sys.stderr,
             )
             sys.exit(1)
-        work_dir = pathlib.Path(args.work_dir)
-        work_dir.mkdir(parents=True, exist_ok=True)
         for cf in args.crystal_files or []:
             p = pathlib.Path(cf)
             if not p.is_file():
                 print(f"Crystal file not found or not a regular file: {cf}", file=sys.stderr)
                 sys.exit(1)
-            shutil.copy2(p.resolve(), work_dir / p.name)
-        return work_dir.resolve()
+            resolved_crystals.append(p.resolve())
+        return pathlib.Path(args.work_dir).resolve(), resolved_crystals
 
     if args.role == "auditor":
         work_dir = (
@@ -161,7 +162,6 @@ def resolve_work_dir(args: argparse.Namespace, lab_root: pathlib.Path, is_resume
             if args.work_dir
             else lab_root / "_independent_auditor" / f"audit_{args.tag}"
         )
-        work_dir.mkdir(parents=True, exist_ok=True)
         resolved = work_dir.resolve()
         if resolved == lab_root:
             print(
@@ -169,11 +169,42 @@ def resolve_work_dir(args: argparse.Namespace, lab_root: pathlib.Path, is_resume
                 file=sys.stderr,
             )
             sys.exit(1)
-        return resolved
+        return resolved, resolved_crystals
 
     work_dir = pathlib.Path(args.work_dir) if args.work_dir else lab_root
-    work_dir.mkdir(parents=True, exist_ok=True)
-    return work_dir.resolve()
+    return work_dir.resolve(), resolved_crystals
+
+
+def sync_crystal_files(
+    resolved_crystals: list[pathlib.Path],
+    work_dir: pathlib.Path,
+    log_dir: pathlib.Path,
+    tag: str,
+) -> None:
+    """Copy validated crystal files into work_dir safely (skip self-copy, back up overwritten snapshot)."""
+    for src in resolved_crystals:
+        dst = work_dir / src.name
+        if dst.exists():
+            try:
+                if src.resolve() == dst.resolve() or os.path.samefile(src, dst):
+                    continue
+            except OSError:
+                if src.resolve() == dst.resolve():
+                    continue
+            try:
+                if src.read_bytes() != dst.read_bytes():
+                    backup = log_dir / f"prev_{tag}_{dst.name}"
+                    if not backup.exists():
+                        shutil.copy2(dst, backup)
+                else:
+                    continue
+            except OSError:
+                pass
+            try:
+                os.chmod(dst, stat.S_IREAD | stat.S_IWRITE)
+            except OSError:
+                pass
+        shutil.copy2(src, dst)
 
 
 def write_session_meta(path: pathlib.Path, meta: dict[str, Any]) -> None:
@@ -296,23 +327,19 @@ def main(argv: list[str] | None = None, *, default_backend: str | None = None) -
         print(str(exc), file=sys.stderr)
         return 1
 
-    lab_root = pathlib.Path(args.lab_root)
-    lab_root.mkdir(parents=True, exist_ok=True)
-    lab_root = lab_root.resolve()
+    lab_root_path = pathlib.Path(args.lab_root).resolve()
     is_resume = bool(args.resume_session_id.strip())
     resume_sid = args.resume_session_id.strip()
 
-    work_dir = resolve_work_dir(args, lab_root, is_resume)
+    # Plan paths and run all preflight checks BEFORE creating directories or copying crystal files.
+    work_dir, resolved_crystals = plan_work_dir(args, lab_root_path, is_resume)
     log_dir = work_dir / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
 
     saved_prompt_path = log_dir / f"prompt_{args.tag}.md"
     stream_path = log_dir / f"stream_{args.tag}.jsonl"
     final_path = log_dir / f"final_{args.tag}.md"
     stderr_path = log_dir / f"stderr_{args.tag}.log"
     session_meta_path = log_dir / f"session_{args.tag}.json"
-
-    saved_prompt_path.write_text(prompt_text, encoding="utf-8")
 
     scripts_dir = pathlib.Path(__file__).resolve().parent
     verify_sealed_oracle("PREFLIGHT", scripts_dir, args.sealed_manifest, args.sealed_target, args.sealed_anchor)
@@ -374,6 +401,15 @@ def main(argv: list[str] | None = None, *, default_backend: str | None = None) -
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+
+    # Commit filesystem state only after all validation, seal, and HTTP-inline consent checks pass.
+    lab_root_path.mkdir(parents=True, exist_ok=True)
+    lab_root = lab_root_path.resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    if resolved_crystals:
+        sync_crystal_files(resolved_crystals, work_dir, log_dir, args.tag)
+    saved_prompt_path.write_text(prompt_text, encoding="utf-8")
 
     meta: dict[str, Any] = {
         "schema": "pulse-forge.session.v1",

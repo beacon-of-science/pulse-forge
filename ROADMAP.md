@@ -60,3 +60,13 @@
 - [x] **示例 `reproduce.py` 三表对齐与 RR 敏感性**：`SMARTED` 与 `QoL_Stress` 复现脚本在训练前强制校验三表逐行一致性；`SMARTED` 支持可选 `--raw-dir` 复算仅保留相邻有效 RR 差分的敏感性结果。
 - [x] **HTTP 续问显式新题面透传**：`invoke_research.py` 在 `--resume-session-id` 续问时若显式传入 `--crystal-files`，不再静默跳过，改为按本轮显式文件拷贝或内联发送。
 - [x] **文档口径与 Shell 引号修复**：修正 `cli_reference.md` 中 `helper_thm'` 的 Bash 引号，准确区分 `QoL_Stress` 重复组数/对数/涉及人数/连通组/剔除人数（`14 组 / 18 对 / 15 人 / 7 连通组 / 剔除 8 人`），并列标注置换随机流 p 值。
+
+## v2.2 — 实验预检、连续窗口防重叠、命题签名守卫与证据绑定结项（已完成）
+
+- [x] **`scripts/preflight.py`**：零依赖开跑前设计体检（组间/配对独立交换单位的理论精确 p 下界、分折单类检查、标签与顺序因素共线探针、半开时间区间 `[start, end)` 重叠与最小间隔检查）。
+- [x] **`scripts/seal_split.py` 连续时间窗与安全间隔**：新增 `--time-end-col`、`--time-source-col` 与 `--embargo`，拦截同一录制内滑动窗重叠与跨折区间重叠。
+- [x] **`scripts/eval_controls.py` 置换防呆与同折对比**：`--perm-mode auto` 随 `--group-col` 自动对齐组粒度、拦截退化不可动设计（`INVALID_DESIGN`）、补全跨表校验防静默跳过，并新增 `compare` 子命令核查同折胜平负、指标方向冲突与多因素混杂变更。
+- [x] **`scripts/verify_lean.py --expected-signatures`**：支持 `.json` / `.lean` 冻结命题签名契约，调用 Lean 内核拦截追加永假前提或弱化结论。
+- [x] **`scripts/audit_verdict.py close --strict` 与 `scripts/pulse_status.py`**：区分空状态（`NONE`）、待修订（`REVISION_REQUIRED`）、缺材料（`INCOMPLETE`）、过期/篡改（`STALE`）与可结项（`READY_TO_CLOSE`），防止无 `verified_claims` 或无清单的空壳绿灯自动结项。
+- [x] **`scripts/invoke_research.py` 失败续问零污染**：先完成封印、权限与 HTTP 内联检查再落盘拷贝题面，同文件自拷贝安全跳过。
+- [x] **示例科学表述与校验收紧**：`SMARTED` 与 `QoL_Stress` 的 `reproduce.py` 拒绝 `--n-refits < 1` 并核验共享 `trial`/`dup_cluster_id` 列；修正首页 `QoL_Stress` 组合模型归因表述并补充单因素消融读数。
