@@ -80,7 +80,7 @@ flowchart LR
 | 只看时长、有效率、年龄等混杂项 | `0.613` | 与下方主模型的预测结果几乎无关（相关系数仅 `0.031`） |
 | **单条记录看皮电波动幅度（主模型）** | **`0.657`** | 78.8%（41/52）的人压力期分数更高，2,000 次整人重训置换 `p = 0.025` |
 | 踢掉所有涉及重复组的人（只留 45 人） | **`0.652`** | 即使彻底删光相关记录，效果依然稳得住 |
-| **心电 + 皮电多模态组合（单条记录）** | **`0.678`** | 加心电特征后小幅提升（两块手表之间泛化为 `0.599 / 0.707`） |
+| **皮电变化率 + 心电联合组合（单条记录）** | **`0.678`** | 在预设五折中，联合加入皮电变化率和三项心电相关特征，AUROC 从 `0.657` 升至 `0.678`，Macro-F1 从 `0.663` 降至 `0.614`；不同被试分折下的增益存在波动，心电的独立贡献仍待确认（两块手表之间泛化为 `0.599 / 0.707`） |
 | **皮电波动 + 时长与有效率联合回归** | **`0.706`** | 独立审稿控制采集质量后，偏相关 **`0.487`**，联合 **`p = 0.00021`**（`OR = 3.64`） |
 | 离线看同一人的两条记录做对比* | **`0.824`** | *允许用同一个人放松和压力两段无标签数据居中对比，不能直接当单次在线预测用 |
 
@@ -191,10 +191,10 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
 
 - **零第三方依赖**：全部调度、校验和三个案例的 `reproduce.py` 复现脚本只用 Python 标准库，Windows、macOS、Linux 都能直接跑，并带 PowerShell 等价脚本。
 - **支持跨模型互审**：通过统一的 `invoke_research.py` 适配 `codex`、`gemini`、`openai-compat`（DeepSeek、Qwen、Ollama、vLLM 等，密钥只从环境变量读取且绝不写日志；传文本题面须显式加 `--inline-files`，拒绝静默漏发）和 `custom-cmd`；双净室可以正反分用不同模型。
-- **理论轨 Lean 4 硬闸门**：`verify_lean.py` 会跳过注释、字符串和带撇号变量名，静态拦截 `sorry`、`admit`、`axiom`、`native_decide`、`unsafe` 等漏洞，并支持冷构建和 `#print axioms` 白名单检查（含带撇号定理名）。
+- **理论轨 Lean 4 硬闸门**：`verify_lean.py` 会跳过注释、字符串和带撇号变量名，静态拦截 `sorry`、`admit`、`axiom`、`native_decide`、`unsafe` 等漏洞，支持冷构建、`#print axioms` 白名单检查（含带撇号定理名）与 `--expected-signatures` 冻结命题签名防弱化校验。
 - **防回溯时间锚点**：所有封存清单带确定性顶层 `root_hash`，可选绑定当前 Git 提交（`--anchor-git` / `--require-clean-git`）并生成只读链式回执（`--anchor-file` / `--prev-anchor`），防止送审前把考卷和清单一块儿调包。
-- **防泄漏和负控都做成了小工具**：支持多折分组与时间顺序校验（`seal_split.py`），以及按整段试次做双侧置换（先判显著性再分正反方向）、防极端震荡的标签打乱检查和常数预测塌缩检测（`eval_controls.py`）。
-- **审稿能形成闭环**：可以同时开一正一反两个净室对撞（`dialectic_spark.py`），让审稿输出结构化裁决（强制 `OPEN P0` 必须亮红灯，分开输出格式合法与是否可放行）并自动生成修改清单（`audit_verdict.py`），把新发现的反例追加进新版只读考卷（`evolve_oracle.py`）。
+- **防泄漏、开跑前预检与负控工具**：`preflight.py` 在开跑前计算独立交换单位的理论精确 p 下界、共线因素与窗口重叠；`seal_split.py` 支持多折分组、连续半开区间 `[start, end)` 与 `--embargo` 间隔校验；`eval_controls.py` 支持自动对齐组粒度的置换检验（不可动设计报 `INVALID_DESIGN`）、`compare` 同折对比与多因素归因告警、双侧标签打乱与塌缩检测。
+- **审稿能形成闭环**：可以同时开一正一反两个净室对撞（`dialectic_spark.py`），让审稿输出结构化裁决（强制 `OPEN P0` 必须亮红灯，禁止空 `verified_claims` 绿灯自动放行，并提供 `close --strict` 核验现场清单与证据文件）并自动生成修改清单（`audit_verdict.py`），把新发现的反例追加进新版只读考卷（`evolve_oracle.py`）。
 - **默认沙箱隔离**：需要跨目录操作时才手动开启放行参数；研究 AI/Agent 本身问题时可显式关掉默认的身份屏蔽检查。
 
 ## 目录结构与测试
@@ -216,6 +216,7 @@ pulse-forge/
 │       ├── init_lab.py
 │       ├── seal_oracle.py
 │       ├── seal_split.py
+│       ├── preflight.py
 │       ├── eval_controls.py
 │       ├── verify_lean.py
 │       ├── audit_verdict.py

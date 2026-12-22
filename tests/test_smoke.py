@@ -890,7 +890,8 @@ class PulseForgeSmokeTests(unittest.TestCase):
         self.assertEqual(st["manifest_count"], 2)
         self.assertEqual(st["verdict_count"], 1)
         self.assertEqual(st["seal_status"], "PASS")
-        self.assertEqual(st["verdict_status"], "PASS")
+        self.assertEqual(st["verdict_schema_status"], "PASS")
+        self.assertEqual(st["verdict_status"], "REVISION_REQUIRED")
         self.assertTrue(any(m["has_lineage"] for m in st["manifests"]))
         self.assertTrue(all(s["stance"] is not None for s in st["sessions"]))
 

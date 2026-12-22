@@ -178,6 +178,9 @@ def validate_verdict_live(verdict_path: pathlib.Path, scripts_dir: pathlib.Path)
     return {
         "verdict_file": str(verdict_path),
         "valid": res.returncode == 0,
+        "schema_valid": bool(parsed.get("schema_valid", res.returncode == 0)),
+        "release_ready": bool(parsed.get("release_ready", False)),
+        "closure_decision": parsed.get("closure_decision", "INVALID_VERDICT" if res.returncode != 0 else "UNKNOWN"),
         "status": "PASS" if res.returncode == 0 else "FAIL",
         "tag": parsed.get("tag", verdict_path.stem),
         "track": parsed.get("track", ""),
@@ -195,6 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Read-only status overview for a PulseForge lab directory.")
     parser.add_argument("lab_root", help="Path to the PulseForge lab root directory.")
     parser.add_argument("--json", action="store_true", help="Output structured JSON.")
+    parser.add_argument("--require-ready", action="store_true", help="Exit 1 unless manifests PASS and verdict_status is READY_TO_CLOSE.")
     args = parser.parse_args(argv)
 
     lab_root = pathlib.Path(args.lab_root).resolve()
@@ -273,14 +277,35 @@ def main(argv: list[str] | None = None) -> int:
     has_seal_fail = any(m["status"] == "FAIL" for m in manifests)
     has_verdict_fail = any(not v["valid"] for v in verdicts)
     has_lean_fail = any(lc["status"] != "PASS" for lc in lean_checks)
+
+    seal_status = "FAIL" if has_seal_fail else ("PASS" if manifests else "NONE")
+    verdict_schema_status = "FAIL" if has_verdict_fail else ("PASS" if verdicts else "NONE")
+    if not verdicts:
+        verdict_status = "NONE"
+    elif has_verdict_fail:
+        verdict_status = "FAIL"
+    else:
+        max_round = max(v.get("round", 0) for v in verdicts)
+        latest = [v for v in verdicts if v.get("round", 0) == max_round]
+        decisions = {v.get("closure_decision", "") for v in latest}
+        if "VETOED" in decisions:
+            verdict_status = "VETOED"
+        elif "REVISION_REQUIRED" in decisions:
+            verdict_status = "REVISION_REQUIRED"
+        elif "INCOMPLETE" in decisions or not manifests:
+            verdict_status = "INCOMPLETE"
+        else:
+            verdict_status = "READY_TO_CLOSE"
+
     summary = {
         "lab_root": str(lab_root),
         "session_count": len(sessions),
         "manifest_count": len(manifests),
         "verdict_count": len(verdicts),
         "lean_check_count": len(lean_checks),
-        "seal_status": "FAIL" if has_seal_fail else "PASS",
-        "verdict_status": "FAIL" if has_verdict_fail else "PASS",
+        "seal_status": seal_status,
+        "verdict_schema_status": verdict_schema_status,
+        "verdict_status": verdict_status,
         "lean_status": "FAIL" if has_lean_fail else ("PASS" if lean_checks else "NONE"),
         "sessions": sessions,
         "manifests": manifests,
@@ -340,7 +365,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"forbidden={lc.get('forbidden_count')} | {lc.get('status')}"
                 )
 
-    return 1 if (has_seal_fail or has_verdict_fail or has_lean_fail) else 0
+    not_ready = args.require_ready and (seal_status != "PASS" or verdict_status != "READY_TO_CLOSE" or has_lean_fail)
+    return 1 if (has_seal_fail or has_verdict_fail or has_lean_fail or not_ready) else 0
 
 
 if __name__ == "__main__":

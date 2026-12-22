@@ -230,6 +230,8 @@ def verify_three_tables() -> tuple[dict[str, dict[str, str]], dict[str, dict[str
             raise ValueError(f"CROSS_TABLE_SUBJECT_MISMATCH at {wid}")
         if not (wr["cohort"] == fr["cohort"] == pr["cohort"]):
             raise ValueError(f"CROSS_TABLE_COHORT_MISMATCH at {wid}")
+        if wr["trial"] != fr["trial"]:
+            raise ValueError(f"CROSS_TABLE_TRIAL_MISMATCH at {wid}")
         if not (int(wr["label"]) == int(fr["label"]) == int(pr["y_true"])):
             raise ValueError(f"CROSS_TABLE_LABEL_MISMATCH at {wid}")
         if int(fr["fold"]) != int(pr["fold"]):
@@ -330,6 +332,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--raw-dir", default="", help="Optional path to SMARTED/Dataset/Smartwatch for contiguous valid RR sensitivity check.")
     args = parser.parse_args(argv)
+    if args.n_refits < 1:
+        print("Error: --n-refits must be >= 1.", file=sys.stderr)
+        return 2
 
     rows, pred_map = load_data()
     if len(rows) != 501:

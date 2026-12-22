@@ -8,8 +8,13 @@
 # 初始化实验目录骨架（--track formal 或 empirical）
 python3 -B -X utf8 "<SKILL_DIR>/scripts/init_lab.py" "<LAB_ROOT>" --track empirical --title "<课题标题>"
 
-# 只读汇总会话（含 backend / stance）、封印（含 root_hash / lineage / anchor 回执）、裁决单与 Lean 门禁状态
+# 只读汇总会话（含 backend / stance）、封印（含 root_hash / lineage / anchor 回执）、裁决状态（NONE/REVISION_REQUIRED/INCOMPLETE/READY_TO_CLOSE）与 Lean 门禁状态
 python3 -B -X utf8 "<SKILL_DIR>/scripts/pulse_status.py" "<LAB_ROOT>"
+
+# 开跑前数据表只读预检（独立单位 p 下界、共线因素探针、半开时间区间 [start, end) 重叠与间隔）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/preflight.py" --demo
+python3 -B -X utf8 "<SKILL_DIR>/scripts/preflight.py" "<windows.csv>" --mode paired --id-col window_id --group-col subject_id --block-col trial --probe trial_order
+python3 -B -X utf8 "<SKILL_DIR>/scripts/preflight.py" "<epochs.csv>" --mode windows --id-col window_id --source-col recording --split-col split --start-col start --end-col end --gap 1.0
 ```
 
 ## 2. 封印、多折防泄漏与防回溯时间锚点
@@ -23,11 +28,12 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_oracle.py" \
   --anchor-file "<MANIFEST_OUT>/oracle_manifest.anchor.json" \
   --set-readonly
 
-# 跨学科多折 GroupKFold / LOSO 防泄漏切分封印（支持 --id-col / --group-col / --time-col / --fold-col / --ordered-folds）
+# 跨学科多折 GroupKFold / LOSO 与连续时间窗防泄漏切分封印（支持 --time-end-col / --time-source-col / --embargo）
 python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_split.py" \
   seal "<cv_folds.csv>" \
   --out "<MANIFEST_OUT>/cv_manifest.json" \
   --fold-col fold --id-col sample_id --group-col subject_id --label-col label \
+  --time-col start --time-end-col end --time-source-col recording --embargo 1.0 \
   --anchor-file "<MANIFEST_OUT>/cv_manifest.anchor.json" \
   --set-readonly
 
@@ -50,8 +56,11 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/evolve_oracle.py" \
 ## 3. 负控统计、Lean 4 硬闸门与裁决校验
 
 ```bash
-# 固定预测分数双侧置换（先按 p_two_sided < alpha 判显著性，再拆 PASS / SIGNIFICANT_INVERSE / NOT_SIGNIFICANT）
-python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" permutation "<preds.csv>" --y-col y_true --score-col y_score --group-col subject_id --block-col trial --perm-mode group --n-perms 1999
+# 固定预测分数双侧置换（--perm-mode auto 传 --group-col 自动按组交换；退化无可动单位返 INVALID_DESIGN）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" permutation "<preds.csv>" --y-col y_true --score-col y_score --group-col subject_id --block-col trial --perm-mode auto --n-perms 1999
+
+# 同折配对模型比较与多因素归因告警（标出指标方向冲突与待做单因素消融）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" compare "<cand_preds.csv>" --baseline-file "<base_preds.csv>" --id-col sample_id --fold-col fold --changed-factors eda_rate ecg_features
 
 # 管线重训 Label-Shuffle 汇总核验（双侧均值 + 单次最大偏差 + 标准差门禁）
 python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" null-check --scores 0.47 0.52 0.49 0.54 0.48 --max-single-dev 0.25 --max-std 0.15
@@ -59,15 +68,17 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" null-check --scores 0.
 # 单窗常数预测塌缩检测
 python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" collapse-check --input-file "<preds.csv>" --score-col y_score
 
-# Lean 4 编译器硬闸门（静态违禁词 + 可选冷构建 + #print axioms 白名单；支持带撇号定理名）
+# Lean 4 编译器硬闸门（静态违禁词 + 可选冷构建 + #print axioms 白名单 + 冻结签名契约防弱化）
 python3 -B -X utf8 "<SKILL_DIR>/scripts/verify_lean.py" "<LEAN_PROJECT_OR_FILE>" \
   --cold-build \
+  --expected-signatures "<ORACLE_DIR>/signatures.json" \
   --theorems main_theorem "helper_thm'" \
   --out "<LAB_ROOT>/lean_verify_stage1.json"
 
-# 结构化裁决单（强制 OPEN P0 => RED；区分 schema_valid 与 release_ready）
+# 结构化裁决单与实时证据绑定结项（NONE / INCOMPLETE / STALE / REVISION_REQUIRED / READY_TO_CLOSE）
 python3 -B -X utf8 "<SKILL_DIR>/scripts/audit_verdict.py" template --track empirical --tag "AUDIT_R1" --out "<AUDIT_DIR>/audit_verdict_R1.json"
 python3 -B -X utf8 "<SKILL_DIR>/scripts/audit_verdict.py" validate "<AUDIT_DIR>/audit_verdict_R1.json"
+python3 -B -X utf8 "<SKILL_DIR>/scripts/audit_verdict.py" close "<LAB_ROOT>" --strict
 python3 -B -X utf8 "<SKILL_DIR>/scripts/audit_verdict.py" build-fix-prompt --verdict "<AUDIT_DIR>/audit_verdict_R1.json" --oracle-manifest "<MANIFEST_OUT>/oracle_v2.json" --out "<LAB_ROOT>/fix_prompt_r2.md"
 ```
 

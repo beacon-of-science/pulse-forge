@@ -80,7 +80,7 @@ Keeping one canonical participant per connected component (**dropping 8 particip
 | Duration, valid fraction, age, device only | `0.613` | Nearly uncorrelated with the main model's predictions (`r = 0.031`) |
 | **Single-record EDA variability (main model)** | **`0.657`** | Higher during stress for 78.8% (41/52) of participants; 2,000 refit swaps gave `p = 0.025` |
 | Drop every subject from any duplicate group (45 left) | **`0.652`** | Still holds after removing all cluster representatives |
-| **ECG + EDA combined (single-record)** | **`0.678`** | Modest gain from adding ECG (cross-watch transfer `0.599 / 0.707`) |
+| **EDA rate + ECG combined (single-record)** | **`0.678`** | On the preset 5 folds, jointly adding EDA rate and three ECG-related features raised AUROC from `0.657` to `0.678` while lowering Macro-F1 from `0.663` to `0.614`; gains vary across subject splits, so ECG's standalone contribution remains unconfirmed (cross-watch transfer `0.599 / 0.707`) |
 | **EDA variability + data-quality controls** | **`0.706`** | After controlling for duration and valid fraction: partial **`r = 0.487`**, joint **`p = 0.00021`** (`OR = 3.64`) |
 | Offline paired comparison within the same person* | **`0.824`** | *Requires both unlabeled recordings from the person; not a single-record online score |
 
@@ -191,10 +191,10 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
 
 - **Zero third-party dependencies**: All orchestration scripts, validators, and the `reproduce.py` walkthrough runners use only the Python standard library on Windows, macOS, and Linux, plus an equivalent PowerShell runner.
 - **Cross-model review without vendor lock-in**: `invoke_research.py` supports `codex`, `gemini`, `openai-compat` (DeepSeek, Qwen, Ollama, vLLM, etc., reading API keys strictly from env vars without logging them; text context files require explicit `--inline-files` to avoid silent omission), and `custom-cmd`. Dual clean-room sparks can pit different models against each other.
-- **Lean 4 compiler hard gate**: `verify_lean.py` strips comments, strings, and prime identifiers cleanly, statically catches `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`, and friends, and supports cold builds plus `#print axioms` allowlist checks (including primed theorem names).
+- **Lean 4 compiler hard gate**: `verify_lean.py` strips comments, strings, and prime identifiers cleanly, statically catches `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`, and friends, and supports cold builds, `#print axioms` allowlist checks (including primed theorem names), and `--expected-signatures` frozen theorem signature guards.
 - **Anti-backdating anchor receipts**: Sealed manifests carry a deterministic top-level `root_hash`, optionally pinned to the current Git commit (`--anchor-git` / `--require-clean-git`) with chained read-only receipts (`--anchor-file` / `--prev-anchor`).
-- **Built-in anti-leakage and negative controls**: Multi-fold group and chronological split checks (`seal_split.py`), plus trial-block permutation tests (significance decided before direction: `PASS` / `SIGNIFICANT_INVERSE` / `NOT_SIGNIFICANT`), spread-guarded label-shuffle checks, and constant-prediction collapse checks (`eval_controls.py`).
-- **Closed review loop**: Parallel opposing brainstorm sessions (`dialectic_spark.py`), validated verdict JSONs (`OPEN P0 => RED`, separating `schema_valid` from `release_ready`) with auto-generated fix briefs (`audit_verdict.py`), and monotonic oracle updates that keep older benchmarks untouched (`evolve_oracle.py`).
+- **Built-in preflight, anti-leakage, and negative controls**: `preflight.py` checks exact p-value lower bounds for exchangeable units, collinear design factors, and window overlaps before training; `seal_split.py` enforces multi-fold group splits plus half-open `[start, end)` intervals with `--embargo`; `eval_controls.py` runs auto-grouped permutation tests (rejecting degenerate zero-move designs as `INVALID_DESIGN`), `compare` paired same-fold checks with multi-factor warnings, spread-guarded label-shuffle checks, and prediction collapse checks.
+- **Closed review loop**: Parallel opposing brainstorm sessions (`dialectic_spark.py`), validated verdict JSONs (`OPEN P0 => RED`, blocking hollow `GREEN` verdicts without `verified_claims`, plus `close --strict` verifying live manifests and evidence files) with auto-generated fix briefs (`audit_verdict.py`), and monotonic oracle updates that keep older benchmarks untouched (`evolve_oracle.py`).
 - **Sandboxed by default**: Cross-directory access is opt-in, and the default human-voice prompt check can be turned off when researching AI/agent behavior directly.
 
 ## Layout and tests
@@ -216,6 +216,7 @@ pulse-forge/
 │       ├── init_lab.py
 │       ├── seal_oracle.py
 │       ├── seal_split.py
+│       ├── preflight.py
 │       ├── eval_controls.py
 │       ├── verify_lean.py
 │       ├── audit_verdict.py

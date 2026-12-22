@@ -46,7 +46,7 @@ python -B -X utf8 examples/empirical-qol-stress/build_qol_v2_dataset.py --raw-di
 | 2 QC features (`valid_frac` + `duration`) | `0.5987` | — | — | Independent auditor split |
 | **Primary single-recording `eda_disp3_log1p`** | **`0.6568`** | **`0.6627`** | **`0.7885` (41/52)** | 95% CI `[0.5640, 0.7404]`; 2,000 refit swaps **`p = 0.02499`** |
 | Strict 45-subject sensitivity (drop all 15 involved in dup groups) | **`0.6519`** | — | — | `60 - 15 = 45`; signal holds with all duplicate components removed |
-| **Multimodal `ECG + EDA` (single-recording)** | **`0.6775`** | `0.6141` | **`0.7885`** | Cross-watch leave-out: `0.5992 / 0.7067` |
+| **EDA rate + ECG combined (single-recording)** | **`0.6775`** | `0.6141` | **`0.7885`** | Jointly adds `eda_rate_abs_mean` + 3 ECG features; Macro-F1 drops vs `0.6627`; cross-watch leave-out: `0.5992 / 0.7067`; ECG standalone gain varies across splits |
 | **EDA dispersion + 2 QC features (auditor check)** | **`0.7064`** | — | — | Refit delta 95% CI `[0.0106, 0.2384]`; partial **`r = 0.487`**, joint **`p = 0.000210`**, **`OR = 3.64`** |
 | Offline within-subject centered `eda_disp3_log1p`* | **`0.8240`** | **`0.8077`** | **`0.8077` (42/52)** | *Embeds 1:1 balanced-pair prior; not deployable single-record |
 

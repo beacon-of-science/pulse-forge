@@ -9,6 +9,8 @@ Schema: `pulse-forge.audit-verdict.v1`
 Subcommands:
   - `template`: write a starter verdict JSON file.
   - `validate`: validate schema, enums, and GREEN/RED consistency rules.
+  - `close`: verify live manifests, anchor receipts, evidence files, and Lean
+    reports inside a lab directory before allowing closure.
   - `build-fix-prompt`: generate a first-person human PI fix brief from OPEN
     issues in a validated verdict JSON (passes IDENTITY_SHIELD).
 """
@@ -19,7 +21,10 @@ import argparse
 import collections
 import datetime as dt
 import json
+import os
 import pathlib
+import stat
+import subprocess
 import sys
 from typing import Any
 
@@ -115,14 +120,26 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
                 if sev in ("P0", "P1"):
                     open_high += 1
 
-    if not isinstance(data.get("verified_claims"), list) or not all(
-        isinstance(x, str) for x in data.get("verified_claims", [])
-    ):
+    verified_claims = data.get("verified_claims")
+    verified_claim_count = 0
+    if not isinstance(verified_claims, list) or not all(isinstance(x, str) for x in verified_claims):
         errors.append("'verified_claims' must be a list of strings.")
+    else:
+        verified_claim_count = sum(1 for x in verified_claims if x.strip())
+
     if not isinstance(data.get("next_actions"), list) or not all(
         isinstance(x, str) for x in data.get("next_actions", [])
     ):
         errors.append("'next_actions' must be a list of strings.")
+
+    if "evidence_files" in data and data["evidence_files"] is not None:
+        if not isinstance(data["evidence_files"], list) or not all(isinstance(x, str) for x in data["evidence_files"]):
+            errors.append("'evidence_files' must be a list of strings when provided.")
+
+    if "manifest_root_hashes" in data and data["manifest_root_hashes"] is not None:
+        mrh = data["manifest_root_hashes"]
+        if not isinstance(mrh, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in mrh.items()):
+            errors.append("'manifest_root_hashes' must be an object mapping strings to strings when provided.")
 
     # Hard consistency invariants
     if light == "GREEN" and seal_verified is False:
@@ -143,11 +160,16 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
         errors.append("MISSING_BLOCKERS_FOR_RED: light='RED' requires at least one OPEN P0 or P1 issue.")
 
     schema_valid = len(errors) == 0
+    warnings: list[str] = []
+    if schema_valid and light == "GREEN" and verified_claim_count == 0:
+        warnings.append("GREEN_WITHOUT_VERIFIED_CLAIMS")
+
     release_ready = bool(
         schema_valid
         and light == "GREEN"
         and seal_verified is True
         and open_high == 0
+        and verified_claim_count > 0
         and lean_verified is not False
         and anchor_verified is not False
     )
@@ -155,6 +177,8 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
         closure_decision = "INVALID_VERDICT"
     elif release_ready:
         closure_decision = "READY_TO_CLOSE"
+    elif light == "GREEN" and verified_claim_count == 0:
+        closure_decision = "INCOMPLETE"
     elif light == "YELLOW":
         closure_decision = "REVISION_REQUIRED"
     else:
@@ -172,9 +196,11 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
         "seal_verified": seal_verified,
         "lean_verified": lean_verified,
         "anchor_verified": anchor_verified,
+        "verified_claim_count": verified_claim_count,
         "open_counts": {s: open_counts[s] for s in VALID_SEVERITIES},
         "open_total": sum(open_counts.values()),
         "open_p0_p1": open_high,
+        "warnings": warnings,
     }
     return errors, meta
 
@@ -329,6 +355,332 @@ def cmd_build_fix_prompt(args: argparse.Namespace) -> int:
     return 0
 
 
+_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def _is_link_or_junction(path: pathlib.Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_file_attributes", 0) & _REPARSE_ATTR:
+        return True
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    return False
+
+
+def _iter_files_safe(root: pathlib.Path) -> list[pathlib.Path]:
+    found: list[pathlib.Path] = []
+    if not root.exists():
+        return found
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = sorted(os.scandir(current), key=lambda e: e.name)
+        except OSError:
+            continue
+        dirs_next: list[pathlib.Path] = []
+        for entry in entries:
+            ep = pathlib.Path(entry.path)
+            if _is_link_or_junction(ep):
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                dirs_next.append(ep)
+            elif entry.is_file(follow_symlinks=False):
+                found.append(ep)
+        for d in reversed(dirs_next):
+            stack.append(d)
+    return found
+
+
+def cmd_close(args: argparse.Namespace) -> int:
+    """Verify live evidence files, manifests, anchor receipts, and Lean checks for lab closure."""
+    lab_root = pathlib.Path(args.lab_root).resolve()
+    if not lab_root.is_dir():
+        print(
+            json.dumps(
+                {
+                    "status": "FAIL",
+                    "closure_decision": "NONE",
+                    "release_ready": False,
+                    "error": f"Lab directory not found: {lab_root}",
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    scripts_dir = pathlib.Path(__file__).resolve().parent
+    all_files = _iter_files_safe(lab_root)
+
+    verdict_entries: list[tuple[pathlib.Path, dict[str, Any], list[str], dict[str, Any]]] = []
+    for fp in all_files:
+        if not (fp.name.startswith("audit_verdict") and fp.suffix == ".json"):
+            continue
+        try:
+            vdata = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            verdict_entries.append((fp, {}, [f"Invalid JSON: {exc}"], {"schema_valid": False, "closure_decision": "INVALID_VERDICT"}))
+            continue
+        if not isinstance(vdata, dict) or vdata.get("schema") != SCHEMA_VERSION:
+            continue
+        if args.tag and vdata.get("tag") != args.tag:
+            continue
+        if args.round is not None and vdata.get("round") != args.round:
+            continue
+        errs, meta = validate_verdict_data(vdata)
+        verdict_entries.append((fp, vdata, errs, meta))
+
+    if not verdict_entries:
+        print(
+            json.dumps(
+                {
+                    "status": "NONE",
+                    "closure_decision": "NONE",
+                    "release_ready": False,
+                    "lab_root": str(lab_root),
+                    "reason": "No matching audit_verdict*.json found.",
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    invalid_verdicts = [
+        {"file": str(fp), "errors": errs}
+        for fp, _, errs, meta in verdict_entries
+        if not meta.get("schema_valid")
+    ]
+    if invalid_verdicts:
+        print(
+            json.dumps(
+                {
+                    "status": "FAIL",
+                    "closure_decision": "INVALID_VERDICT",
+                    "release_ready": False,
+                    "lab_root": str(lab_root),
+                    "invalid_verdicts": invalid_verdicts,
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    verdict_entries.sort(key=lambda item: (item[3].get("round", 0), item[3].get("tag", "")))
+    vp, vdata, _, vmeta = verdict_entries[-1]
+
+    if vmeta["light"] == "RED":
+        print(
+            json.dumps(
+                {
+                    "status": "VETOED",
+                    "closure_decision": "VETOED",
+                    "release_ready": False,
+                    "verdict_file": str(vp),
+                    "light": "RED",
+                    "evidence_level": vmeta["evidence_level"],
+                    "open_p0_p1": vmeta["open_p0_p1"],
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    if vmeta["light"] == "YELLOW":
+        print(
+            json.dumps(
+                {
+                    "status": "REVISION_REQUIRED",
+                    "closure_decision": "REVISION_REQUIRED",
+                    "release_ready": False,
+                    "verdict_file": str(vp),
+                    "light": "YELLOW",
+                    "evidence_level": vmeta["evidence_level"],
+                    "open_p0_p1": vmeta["open_p0_p1"],
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    if vmeta["verified_claim_count"] == 0:
+        print(
+            json.dumps(
+                {
+                    "status": "INCOMPLETE",
+                    "closure_decision": "INCOMPLETE",
+                    "release_ready": False,
+                    "verdict_file": str(vp),
+                    "light": vmeta["light"],
+                    "evidence_level": vmeta["evidence_level"],
+                    "reason": "GREEN verdict lacks any non-empty verified_claims.",
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    # Index anchor receipts and live-verify manifests
+    anchor_index: dict[str, pathlib.Path] = {}
+    seal_manifests: list[tuple[pathlib.Path, dict[str, Any]]] = []
+    for fp in all_files:
+        if fp.parent.name != "manifests" or fp.suffix != ".json":
+            continue
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            seal_manifests.append((fp, {"schema": "invalid"}))
+            continue
+        if not isinstance(obj, dict):
+            continue
+        schema = str(obj.get("schema", ""))
+        if schema == "pulse-forge.anchor-receipt.v1":
+            mp = obj.get("manifest_path")
+            if isinstance(mp, str) and mp.strip():
+                anchor_index[str(pathlib.Path(mp).resolve())] = fp.resolve()
+                anchor_index.setdefault(pathlib.Path(mp).name, fp.resolve())
+        elif schema in ("pulse-forge.oracle-seal.v1", "pulse-forge.split-seal.v1"):
+            seal_manifests.append((fp, obj))
+
+    missing_reasons: list[str] = []
+    stale_reasons: list[str] = []
+    verified_manifests: list[str] = []
+    live_root_hashes: dict[str, str] = {}
+
+    if not seal_manifests:
+        missing_reasons.append("No sealed oracle or split manifest found under manifests/.")
+    else:
+        for mp, mobj in seal_manifests:
+            schema = str(mobj.get("schema", ""))
+            if schema == "pulse-forge.oracle-seal.v1":
+                verifier = scripts_dir / "seal_oracle.py"
+            elif schema == "pulse-forge.split-seal.v1":
+                verifier = scripts_dir / "seal_split.py"
+            else:
+                stale_reasons.append(f"Invalid manifest JSON: {mp}")
+                continue
+            resolved_m = str(mp.resolve())
+            anc = anchor_index.get(resolved_m) or anchor_index.get(mp.name)
+            cmd = [sys.executable, "-B", "-X", "utf8", str(verifier), "verify", "--manifest", resolved_m]
+            if anc is not None:
+                cmd.extend(["--anchor-file", str(anc)])
+            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if res.returncode != 0:
+                stale_reasons.append(f"Manifest verification failed: {mp.name}")
+                continue
+            verified_manifests.append(mp.name)
+            try:
+                ver_json = json.loads(res.stdout)
+                rh = str(ver_json.get("root_hash", ""))
+                if rh:
+                    live_root_hashes[mp.name] = rh
+                    live_root_hashes[resolved_m] = rh
+            except json.JSONDecodeError:
+                pass
+
+    declared_hashes = vdata.get("manifest_root_hashes")
+    if isinstance(declared_hashes, dict):
+        for key, expected_hash in declared_hashes.items():
+            actual_hash = live_root_hashes.get(key) or live_root_hashes.get(pathlib.Path(key).name)
+            if actual_hash is None:
+                missing_reasons.append(f"Declared manifest '{key}' not found in verified manifests.")
+            elif actual_hash != expected_hash:
+                stale_reasons.append(f"Manifest root_hash mismatch for '{key}': expected={expected_hash} live={actual_hash}")
+
+    evidence_files = vdata.get("evidence_files")
+    if isinstance(evidence_files, list):
+        for ef in evidence_files:
+            ep = pathlib.Path(ef)
+            if not ep.is_absolute():
+                ep = lab_root / ep
+            if not ep.is_file() or ep.stat().st_size == 0:
+                missing_reasons.append(f"Missing or empty evidence file: {ef}")
+
+    if args.strict and vdata.get("track") == "formal" and vdata.get("lean_verified") is True:
+        lean_reports: list[dict[str, Any]] = []
+        for fp in all_files:
+            if fp.name.startswith("lean_verify") and fp.suffix == ".json":
+                try:
+                    ld = json.loads(fp.read_text(encoding="utf-8"))
+                    if isinstance(ld, dict) and ld.get("schema") == "pulse-forge.lean-verify.v1":
+                        lean_reports.append(ld)
+                except (OSError, json.JSONDecodeError):
+                    continue
+        passing_lean = [lr for lr in lean_reports if lr.get("status") == "PASS" and lr.get("compiler_checked") is True]
+        if not passing_lean:
+            missing_reasons.append("No passing compiler-checked lean_verify*.json found for formal GREEN verdict.")
+        else:
+            for lr in passing_lean:
+                t_str = str(lr.get("target", ""))
+                if t_str and not pathlib.Path(t_str).exists():
+                    stale_reasons.append(f"Lean verification target missing: {t_str}")
+
+    if stale_reasons:
+        print(
+            json.dumps(
+                {
+                    "status": "STALE",
+                    "closure_decision": "STALE",
+                    "release_ready": False,
+                    "verdict_file": str(vp),
+                    "light": vmeta["light"],
+                    "evidence_level": vmeta["evidence_level"],
+                    "reasons": stale_reasons + missing_reasons,
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    if missing_reasons:
+        print(
+            json.dumps(
+                {
+                    "status": "INCOMPLETE",
+                    "closure_decision": "INCOMPLETE",
+                    "release_ready": False,
+                    "verdict_file": str(vp),
+                    "light": vmeta["light"],
+                    "evidence_level": vmeta["evidence_level"],
+                    "reasons": missing_reasons,
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    print(
+        json.dumps(
+            {
+                "status": "PASS",
+                "closure_decision": "READY_TO_CLOSE",
+                "release_ready": True,
+                "lab_root": str(lab_root),
+                "verdict_file": str(vp),
+                "light": vmeta["light"],
+                "evidence_level": vmeta["evidence_level"],
+                "allowed_scope": vdata.get("summary", ""),
+                "verified_claim_count": vmeta["verified_claim_count"],
+                "verified_manifests": verified_manifests,
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Validate structured PulseForge audit verdicts and generate fix prompts.")
     sub = p.add_subparsers(dest="command", required=True)
@@ -341,6 +693,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     pv = sub.add_parser("validate", help="Validate verdict JSON schema and GREEN/RED consistency.")
     pv.add_argument("verdict_file")
+
+    pc = sub.add_parser("close", help="Verify live manifests, anchor receipts, and evidence before closing a lab stage.")
+    pc.add_argument("lab_root")
+    pc.add_argument("--tag", default="")
+    pc.add_argument("--round", type=int, default=None)
+    pc.add_argument("--strict", action="store_true", help="Require compiler-checked Lean report for formal lean_verified=true verdicts.")
 
     pb = sub.add_parser("build-fix-prompt", help="Build a human-voiced fix prompt from OPEN issues.")
     pb.add_argument("--verdict", required=True)
@@ -356,6 +714,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_template(args)
     if args.command == "validate":
         return cmd_validate(args)
+    if args.command == "close":
+        return cmd_close(args)
     return cmd_build_fix_prompt(args)
 
 

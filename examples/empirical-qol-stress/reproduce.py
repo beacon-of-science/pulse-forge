@@ -231,6 +231,8 @@ def verify_three_tables() -> tuple[dict[str, dict[str, str]], dict[str, dict[str
             raise ValueError(f"CROSS_TABLE_SUBJECT_MISMATCH at {rid}")
         if fr_f["phase"] != fr_c["phase"]:
             raise ValueError(f"CROSS_TABLE_PHASE_MISMATCH at {rid}")
+        if fr_f["dup_cluster_id"] != fr_c["dup_cluster_id"]:
+            raise ValueError(f"CROSS_TABLE_DUP_CLUSTER_MISMATCH at {rid}")
         if not (int(fr_f["label"]) == int(fr_c["label"]) == int(pr["y_true"])):
             raise ValueError(f"CROSS_TABLE_LABEL_MISMATCH at {rid}")
         if int(fr_c["fold"]) != int(pr["fold"]):
@@ -279,6 +281,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--n-refits", type=int, default=200, help="Number of subject-level label-swap refits (default 200; use 2000 for full run).")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
+    if args.n_refits < 1:
+        print("Error: --n-refits must be >= 1.", file=sys.stderr)
+        return 2
 
     rows, pred_map = load_data()
     if len(rows) != 104:
@@ -315,6 +320,26 @@ def main(argv: list[str] | None = None) -> int:
         ]
         for r in rows
     ]
+    X_primary_plus_ecg = [
+        [
+            math.log1p(r["eda_scl_std"]),
+            math.log1p(r["eda_scl_iqr"]),
+            math.log1p(r["eda_scl_range_90_10"]),
+            r["ecg_hr_reported"],
+            r["rr_sdnn"],
+            r["rr_rmssd"],
+        ]
+        for r in rows
+    ]
+    X_primary_plus_rate = [
+        [
+            math.log1p(r["eda_scl_std"]),
+            math.log1p(r["eda_scl_iqr"]),
+            math.log1p(r["eda_scl_range_90_10"]),
+            math.log1p(r["eda_rate_abs_mean"]),
+        ]
+        for r in rows
+    ]
     X_qc2 = [[r["eda_valid_frac"], r["eda_duration_clean_sec"]] for r in rows]
     X_qc2_eda = [
         [
@@ -343,6 +368,8 @@ def main(argv: list[str] | None = None) -> int:
     scores_primary = oof_logreg(X_primary, y, folds, c_val=0.5)
     scores_conf = oof_logreg(X_conf, y, folds, c_val=0.5)
     scores_multi = oof_logreg(X_multi, y, folds, c_val=0.5)
+    scores_primary_plus_ecg = oof_logreg(X_primary_plus_ecg, y, folds, c_val=0.5)
+    scores_primary_plus_rate = oof_logreg(X_primary_plus_rate, y, folds, c_val=0.5)
     scores_qc2 = oof_logreg(X_qc2, y, folds, c_val=0.5)
     scores_qc2_eda = oof_logreg(X_qc2_eda, y, folds, c_val=0.5)
     scores_offline = oof_logreg(X_offline, y, folds, c_val=0.5)
@@ -452,6 +479,9 @@ def main(argv: list[str] | None = None) -> int:
             "confounder_5_oof_auroc": round(compute_auroc(y, scores_conf), 6),
             "corr_primary_vs_confounder_oof": round(pearson_r(scores_primary, scores_conf), 6),
             "multimodal_ecg_eda_oof_auroc": round(compute_auroc(y, scores_multi), 6),
+            "multimodal_ecg_eda_macro_f1": round(compute_macro_f1(y, scores_multi), 6),
+            "primary_plus_ecg_only_oof_auroc": round(compute_auroc(y, scores_primary_plus_ecg), 6),
+            "primary_plus_eda_rate_only_oof_auroc": round(compute_auroc(y, scores_primary_plus_rate), 6),
             "qc2_oof_auroc": round(compute_auroc(y, scores_qc2), 6),
             "qc2_plus_eda_disp3_oof_auroc": round(compute_auroc(y, scores_qc2_eda), 6),
             "offline_paired_centered_oof_auroc": round(compute_auroc(y, scores_offline), 6),
