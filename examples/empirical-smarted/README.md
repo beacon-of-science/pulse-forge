@@ -15,8 +15,27 @@ Every participant completed the fixed sequence `Rest_1 -> Video_Positivi -> Rest
 ## Artifacts included
 
 - `CRYSTAL_stage0.md`: purified problem note and Beat-1 baselines before clean-room exploration
+- `smarted_windows.csv` & `cv_folds.csv`: anonymized derived 60 s feature table (`501` rows) and 5-fold cohort-stratified `GroupKFold` split
+- `oof_preds_primary.csv`: archived out-of-fold predictions for the primary clean model (`gsr_log_plus_hrv_delta`)
+- `reproduce.py`: zero-dependency (Python 3.10+ stdlib only) script that refits the 5-fold L2 logistic regression models from scratch, verifies max OOF error `< 1e-4` against `oof_preds_primary.csv`, runs trial-block label-swap refits, and invokes `seal_split.py`, `eval_controls.py`, and `audit_verdict.py`
+- `build_dataset.py`: zero-dependency builder to reconstruct `smarted_windows.csv` and `cv_folds.csv` from the raw Zenodo `6900984` release (`SMARTED/Dataset/Smartwatch`)
 - `audit_verdict_r1.json`: Round-1 independent audit verdict (`YELLOW / L2`, 0 `P0`, 3 `P1`, 8 total issues)
 - `audit_verdict_r2.json`: Round-2 re-audit verdict (`GREEN / L2`, all 8 issues `RESOLVED`, 23 fault-injection checks rejected)
+
+## Reproduce locally
+
+```bash
+# Offline zero-dependency reproduction (seconds)
+python -B -X utf8 examples/empirical-smarted/reproduce.py --n-refits 200
+
+# Full 1,999 trial-block label-swap refits
+python -B -X utf8 examples/empirical-smarted/reproduce.py --n-refits 1999
+
+# Optional: rebuild derived CSVs from raw Zenodo 6900984 files (CC-BY-4.0)
+python -B -X utf8 examples/empirical-smarted/build_dataset.py --raw-dir /path/to/SMARTED/Dataset/Smartwatch --out-dir /tmp/smarted_rebuilt
+```
+
+*Data attribution*: Derived tables come from SMARTED (Zenodo `6900984`, DOI `10.5281/zenodo.6900984`, CC-BY-4.0). Raw sensor files are not bundled in this repository.
 
 ## Shortcuts exposed vs cleaned results
 

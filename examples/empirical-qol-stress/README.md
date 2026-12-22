@@ -15,7 +15,26 @@ We preserved `v1` untouched and built a clean deduplicated **`v2` oracle** keepi
 ## Artifacts included
 
 - `CRYSTAL_stage0.md`: purified problem note and Beat-1 baselines before deduplication
+- `qol_dedup_features.csv` & `cv_folds.csv`: anonymized deduplicated feature table (`104` unique EDA hashes across `52` subjects) and 5-fold `GroupKFold` split
+- `oof_preds_primary.csv`: archived out-of-fold predictions for the primary single-record model (`eda_disp3_log1p`)
+- `reproduce.py`: zero-dependency (Python 3.10+ stdlib only) script that verifies hash uniqueness, refits all 5-fold L2 logistic regression models from scratch (including the 45-subject sensitivity check, multimodal `ECG + EDA`, `QC + EDA`, and offline paired centering), matches `oof_preds_primary.csv` within `< 1e-4`, runs subject-level label-swap refits, and invokes `seal_split.py`, `eval_controls.py`, and `audit_verdict.py`
+- `build_qol_v2_dataset.py`: builder to reconstruct `qol_dedup_features.csv` and `cv_folds.csv` from the raw Zenodo `24345701` release (`QoL_Stress/data`; requires `numpy`, `pandas`, and `scipy` for 250 Hz ECG filtering and R-peak detection)
 - `audit_verdict_r1.json`: independent Round-1 audit verdict (`YELLOW / L3`, `0 P0`, `2 P1` protocol/provenance caveats)
+
+## Reproduce locally
+
+```bash
+# Offline zero-dependency reproduction (seconds)
+python -B -X utf8 examples/empirical-qol-stress/reproduce.py --n-refits 200
+
+# Full 2,000 subject-level label-swap refits
+python -B -X utf8 examples/empirical-qol-stress/reproduce.py --n-refits 2000
+
+# Optional: rebuild derived CSVs from raw Zenodo 24345701 files (CC-BY-4.0)
+python -B -X utf8 examples/empirical-qol-stress/build_qol_v2_dataset.py --raw-dir /path/to/QoL_Stress/data --out-dir /tmp/qol_rebuilt
+```
+
+*Data attribution*: Derived tables come from QoL_Stress v1.1 (Zenodo `24345701`, DOI `10.5281/zenodo.24345701`, CC-BY-4.0). Raw ECG/EDA waveforms are not bundled in this repository.
 
 ## Verified results on deduplicated cohort (`52` subjects, `104` records)
 

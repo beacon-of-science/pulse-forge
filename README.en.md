@@ -40,7 +40,7 @@ flowchart LR
 
 ## Three public walkthroughs
 
-All three walkthroughs below ran on real, public problems—no synthetic toy datasets. Full notes, scripts, and verdict JSON files live under `examples/`.
+All three walkthroughs below ran on real, public problems—no synthetic toy datasets. Each folder under `examples/` includes derived tables, zero-dependency reproduction scripts (`reproduce.py` / `alpha_formula.py`), and audit verdict JSONs. Both empirical folders also include builders to reconstruct derived CSVs from the original Zenodo releases (raw sensor downloads are not bundled in this repository).
 
 ### 1. Math & algorithms: circulant graph independence number ([`examples/formal-circulant/`](./examples/formal-circulant/))
 
@@ -189,12 +189,12 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research_codex.py" \
 
 ## How it's built
 
-- **Zero third-party dependencies**: All orchestration and verification scripts use only the Python standard library on Windows, macOS, and Linux, plus an equivalent PowerShell runner.
-- **Cross-model review without vendor lock-in**: `invoke_research.py` supports `codex`, `gemini`, `openai-compat` (DeepSeek, Qwen, Ollama, vLLM, etc., reading API keys strictly from env vars without logging them), and `custom-cmd`. Dual clean-room sparks can pit different models against each other.
-- **Lean 4 compiler hard gate**: `verify_lean.py` strips comments, strings, and prime identifiers cleanly, statically catches `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`, and friends, and supports cold builds plus `#print axioms` allowlist checks.
+- **Zero third-party dependencies**: All orchestration scripts, validators, and the `reproduce.py` walkthrough runners use only the Python standard library on Windows, macOS, and Linux, plus an equivalent PowerShell runner.
+- **Cross-model review without vendor lock-in**: `invoke_research.py` supports `codex`, `gemini`, `openai-compat` (DeepSeek, Qwen, Ollama, vLLM, etc., reading API keys strictly from env vars without logging them; text context files require explicit `--inline-files` to avoid silent omission), and `custom-cmd`. Dual clean-room sparks can pit different models against each other.
+- **Lean 4 compiler hard gate**: `verify_lean.py` strips comments, strings, and prime identifiers cleanly, statically catches `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`, and friends, and supports cold builds plus `#print axioms` allowlist checks (including primed theorem names).
 - **Anti-backdating anchor receipts**: Sealed manifests carry a deterministic top-level `root_hash`, optionally pinned to the current Git commit (`--anchor-git` / `--require-clean-git`) with chained read-only receipts (`--anchor-file` / `--prev-anchor`).
-- **Built-in anti-leakage and negative controls**: Multi-fold group and chronological split checks (`seal_split.py`), plus trial-block permutation tests, spread-guarded label-shuffle checks, and constant-prediction collapse checks (`eval_controls.py`).
-- **Closed review loop**: Parallel opposing brainstorm sessions (`dialectic_spark.py`), validated verdict JSONs with auto-generated fix briefs (`audit_verdict.py`), and monotonic oracle updates that keep older benchmarks untouched (`evolve_oracle.py`).
+- **Built-in anti-leakage and negative controls**: Multi-fold group and chronological split checks (`seal_split.py`), plus trial-block permutation tests (significance decided before direction: `PASS` / `SIGNIFICANT_INVERSE` / `NOT_SIGNIFICANT`), spread-guarded label-shuffle checks, and constant-prediction collapse checks (`eval_controls.py`).
+- **Closed review loop**: Parallel opposing brainstorm sessions (`dialectic_spark.py`), validated verdict JSONs (`OPEN P0 => RED`, separating `schema_valid` from `release_ready`) with auto-generated fix briefs (`audit_verdict.py`), and monotonic oracle updates that keep older benchmarks untouched (`evolve_oracle.py`).
 - **Sandboxed by default**: Cross-directory access is opt-in, and the default human-voice prompt check can be turned off when researching AI/agent behavior directly.
 
 ## Layout and tests
@@ -204,9 +204,9 @@ pulse-forge/
 ├── plugin.json
 ├── ROADMAP.md
 ├── examples/
-│   ├── formal-circulant/
-│   ├── empirical-smarted/
-│   └── empirical-qol-stress/
+│   ├── formal-circulant/        # alpha_formula.py + crystal + README
+│   ├── empirical-smarted/       # derived CSVs + reproduce.py + build_dataset.py + verdicts
+│   └── empirical-qol-stress/    # derived CSVs + reproduce.py + build_qol_v2_dataset.py + verdict
 ├── skills/pulse-forge/
 │   ├── SKILL.md
 │   ├── references/

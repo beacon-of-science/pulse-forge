@@ -1,0 +1,124 @@
+# PulseForge CLI 工具参考手册（按需加载）
+
+记 `<SKILL_DIR>` 为本技能安装目录（Windows 将 `python3` 替换为 `python`，运行 Python 时**严禁加 `-O`**）。
+
+## 1. 建棚与只读总览
+
+```bash
+# 初始化实验目录骨架（--track formal 或 empirical）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/init_lab.py" "<LAB_ROOT>" --track empirical --title "<课题标题>"
+
+# 只读汇总会话（含 backend / stance）、封印（含 root_hash / lineage / anchor 回执）、裁决单与 Lean 门禁状态
+python3 -B -X utf8 "<SKILL_DIR>/scripts/pulse_status.py" "<LAB_ROOT>"
+```
+
+## 2. 封印、多折防泄漏与防回溯时间锚点
+
+```bash
+# 封印外部只读考卷目录（自动跳过 symlink / Windows 目录联接）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_oracle.py" \
+  seal "<ORACLE_DIR>" \
+  --out "<MANIFEST_OUT>/oracle_manifest.json" \
+  --anchor-git \
+  --anchor-file "<MANIFEST_OUT>/oracle_manifest.anchor.json" \
+  --set-readonly
+
+# 跨学科多折 GroupKFold / LOSO 防泄漏切分封印（支持 --id-col / --group-col / --time-col / --fold-col / --ordered-folds）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_split.py" \
+  seal "<cv_folds.csv>" \
+  --out "<MANIFEST_OUT>/cv_manifest.json" \
+  --fold-col fold --id-col sample_id --group-col subject_id --label-col label \
+  --anchor-file "<MANIFEST_OUT>/cv_manifest.anchor.json" \
+  --set-readonly
+
+# 独立核验封印与链式回执
+python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_oracle.py" verify "<ORACLE_DIR>" --manifest "<MANIFEST_OUT>/oracle_manifest.json" --anchor-file "<MANIFEST_OUT>/oracle_manifest.anchor.json"
+python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_split.py" verify --manifest "<MANIFEST_OUT>/cv_manifest.json" --anchor-file "<MANIFEST_OUT>/cv_manifest.anchor.json"
+
+# 考卷单调进化（保留 v1 只读不动，追加反例生成 v2 并写 lineage / 回执链）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/evolve_oracle.py" \
+  --base-manifest "<MANIFEST_OUT>/oracle_v1.json" \
+  --add "<new_counterexample.py>" \
+  --out-dir "<LAB_ROOT>/sealed_oracle_v2" \
+  --manifest-out "<MANIFEST_OUT>/oracle_v2.json" \
+  --anchor-file "<MANIFEST_OUT>/oracle_v2.anchor.json" \
+  --prev-anchor "<MANIFEST_OUT>/oracle_v1.anchor.json" \
+  --note "Added confirmed counterexamples" \
+  --set-readonly
+```
+
+## 3. 负控统计、Lean 4 硬闸门与裁决校验
+
+```bash
+# 固定预测分数双侧置换（先按 p_two_sided < alpha 判显著性，再拆 PASS / SIGNIFICANT_INVERSE / NOT_SIGNIFICANT）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" permutation "<preds.csv>" --y-col y_true --score-col y_score --group-col subject_id --block-col trial --perm-mode group --n-perms 1999
+
+# 管线重训 Label-Shuffle 汇总核验（双侧均值 + 单次最大偏差 + 标准差门禁）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" null-check --scores 0.47 0.52 0.49 0.54 0.48 --max-single-dev 0.25 --max-std 0.15
+
+# 单窗常数预测塌缩检测
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" collapse-check --input-file "<preds.csv>" --score-col y_score
+
+# Lean 4 编译器硬闸门（静态违禁词 + 可选冷构建 + #print axioms 白名单；支持带撇号定理名）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/verify_lean.py" "<LEAN_PROJECT_OR_FILE>" \
+  --cold-build \
+  --theorems main_theorem helper_thm' \
+  --out "<LAB_ROOT>/lean_verify_stage1.json"
+
+# 结构化裁决单（强制 OPEN P0 => RED；区分 schema_valid 与 release_ready）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/audit_verdict.py" template --track empirical --tag "AUDIT_R1" --out "<AUDIT_DIR>/audit_verdict_R1.json"
+python3 -B -X utf8 "<SKILL_DIR>/scripts/audit_verdict.py" validate "<AUDIT_DIR>/audit_verdict_R1.json"
+python3 -B -X utf8 "<SKILL_DIR>/scripts/audit_verdict.py" build-fix-prompt --verdict "<AUDIT_DIR>/audit_verdict_R1.json" --oracle-manifest "<MANIFEST_OUT>/oracle_v2.json" --out "<LAB_ROOT>/fix_prompt_r2.md"
+```
+
+## 4. 异构多后端调度（`invoke_research.py` / `dialectic_spark.py`）
+
+支持的后端：`codex`（默认）、`gemini`、`openai-compat`（DeepSeek / Qwen / Ollama / vLLM 等，密钥仅从环境变量读取且永不落盘）、`custom-cmd`（`shell=False`）。
+
+```bash
+# 单路净室 spark（codex / gemini 可直接读本地副本）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research.py" \
+  --backend codex --role spark --tag "SPARK_T1" \
+  --lab-root "<LAB_ROOT>" --crystal-files "<LAB_ROOT>/CRYSTAL_stage0.md" \
+  --prompt "独立复算算例并查文献，评估开放问题能不能直接做出来。"
+
+# 精确按 session_id 续问（禁用 --last 防并发串线）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research.py" \
+  --backend codex --role spark --tag "SPARK_T2" \
+  --lab-root "<LAB_ROOT>" --work-dir "<SPARK_WORK_DIR>" \
+  --resume-session-id "<SESSION_ID>" \
+  --prompt "写个零依赖脚本测退化边界，并去掉一层保护做负控检查。"
+
+# HTTP 纯文本后端（openai-compat）带题面时必须显式传 --inline-files 确认外发 UTF-8 文本
+python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research.py" \
+  --backend openai-compat --api-base "https://api.deepseek.com/v1" \
+  --api-key-env DEEPSEEK_API_KEY --model "<MODEL_ID>" \
+  --role spark --tag "SPARK_HTTP" --lab-root "<LAB_ROOT>" \
+  --crystal-files "<LAB_ROOT>/CRYSTAL_stage0.md" --inline-files --max-inline-bytes 262144 \
+  --prompt "独立核查这份题面中最容易出错的假设与混杂。"
+
+# 异构双净室正反对撞（若任一方使用 openai-compat，同样需显式传 --inline-files）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/dialectic_spark.py" \
+  --track empirical --tag "DIA_MIX" --lab-root "<LAB_ROOT>" \
+  --crystal-files "<LAB_ROOT>/CRYSTAL_stage0.md" \
+  --pro-backend codex --anti-backend gemini
+
+# solver 与独立 auditor（支持 --sealed-anchor 前后核验、--max-minutes 与 --idle-timeout 熔断）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research.py" \
+  --backend codex --role solver --tag "SOLVE_S1" \
+  --lab-root "<LAB_ROOT>" --work-dir "<LAB_ROOT>/stage1_solver" \
+  --sealed-manifest "<MANIFEST_OUT>/oracle_manifest.json" \
+  --sealed-anchor "<MANIFEST_OUT>/oracle_manifest.anchor.json" \
+  --sandbox workspace-write --max-minutes 30 --idle-timeout 300 \
+  --prompt-file "<LAB_ROOT>/stage1_solver/prompt_solver.md"
+
+python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research.py" \
+  --backend gemini --role auditor --tag "AUDIT_S1" \
+  --lab-root "<LAB_ROOT>" \
+  --sealed-manifest "<MANIFEST_OUT>/oracle_manifest.json" \
+  --sealed-anchor "<MANIFEST_OUT>/oracle_manifest.anchor.json" \
+  --sandbox workspace-write \
+  --prompt-file "<LAB_ROOT>/audit_prompt_s1.md"
+```
+
+向后兼容入口：`invoke_research_codex.py`（直接委托给 `invoke_research.py --backend codex`）与 Windows PowerShell `invoke_research_codex.ps1`（支持 `-SealedAnchor`）。

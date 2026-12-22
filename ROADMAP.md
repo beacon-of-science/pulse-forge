@@ -44,3 +44,12 @@
 - [x] **防回溯完整性锚点（`scripts/_anchor.py`）**：`seal_oracle.py`、`seal_split.py` 与 `evolve_oracle.py` 统一计算确定性顶层 `root_hash`，支持 Git HEAD 绑定（`--anchor-git` / `--require-clean-git`）及只读链式回执（`--anchor-file` / `--prev-anchor`），并在调度前后与状态面板自动核验。
 
 > 说明：非科研场景（如长篇写作、内容创作等）不并入本科研主仓，建议作为独立 workflow 另行维护，保持科研引擎简洁纯粹。
+
+## v2.1 — 外部评测纠偏、可复现案例套件与入口精简（已完成）
+
+- [x] **HTTP 后端显式内联题面（`_backends.py` / `invoke_research.py` / `dialectic_spark.py`）**：`openai-compat` 传入 `--crystal-files` / `--context-files` 时必须显式加 `--inline-files`，拒绝二进制/超限与静默漏发，并在会话元数据记录 `inlined_files`。
+- [x] **双侧置换显著性与方向解耦（`eval_controls.py`）**：先按 `p_two_sided < alpha` 判显著性，再拆 `PASS` 与 `SIGNIFICANT_INVERSE`，显式标注 `evaluation_mode: "fixed_predictions"`。
+- [x] **裁决否决权与状态分离（`audit_verdict.py`）**：强制 `OPEN P0 => RED`（拒绝 `P0 + YELLOW`），分开输出 `schema_valid`、`release_ready` 与 `closure_decision`。
+- [x] **Lean 撇号定理名解析修复（`verify_lean.py`）**：按右侧固定短语定界，支持 `add_zero_demo'` 等合法带撇号定理名。
+- [x] **两套公开实证案例可复跑套件**：在 `examples/empirical-smarted/` 与 `examples/empirical-qol-stress/` 补齐匿名派生 CSV、构建脚本与零依赖一键重训核验脚本 `reproduce.py`。
+- [x] **精简 `SKILL.md` 入口**：压至百行以内，将命令行示例拆入 `references/cli_reference.md`，并补充“开发回归集 vs 结题终考集”规范。

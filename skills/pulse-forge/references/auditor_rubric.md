@@ -21,8 +21,8 @@
 ## 2. 四类必查致命硬伤（按严重度排序）
 
 1. **P0 可靠性漏洞与真反例（最高否决权，一票亮红灯 🔴）**：
-   - 正文公式代入具体小整数（如 $n=32, j=0$ 或空集 $M=0$）左右不相等或符号写反；
-   - 证明漏掉某段参数区间（如 $p > \sqrt{n}$、偏心盒 $f_r \notin B_0$、死片等号、溢出墙等号）；
+   - 正文公式代入具体小整数（如 `n=32, j=0` 或空集 `M=0`）左右不相等或符号写反；
+   - 证明漏掉某段参数区间（如 `p > sqrt(n)`、偏心盒 `f_r not in B_0`、死片等号、溢出墙等号）；
    - 前端转译或检查器存在语义失真，能把真实违约输入签发为“安全”，或未绑定题面哈希/时域参数导致篡改题面仍报 `PASS`；
    - 双重否定笔误把“包含于安全集”写成“不踏入坏集补集”（即全程违约）。
 2. **P1 算例量身喂球与退化偷懒（亮红灯 🔴 或黄灯 🟡）**：
@@ -63,6 +63,6 @@
 
 ## 4. 闭环销账与考卷滚雪球进化
 
-1. 执行 `audit_verdict.py validate <audit_verdict_<TAG>.json>`，确保绿灯不含未核验封印、未核验 Lean/锚点（若提供 `lean_verified`/`anchor_verified`）或未关闭 `P0/P1` 阻断项。
+1. 执行 `audit_verdict.py validate <audit_verdict_<TAG>.json>`，确保绿灯不含未核验封印、未核验 Lean/锚点（若提供 `lean_verified`/`anchor_verified`）或未关闭 `P0/P1` 阻断项（存在 `OPEN P0` 时强制 `RED`）。
 2. 若检出新反例且裁决为黄灯/红灯，不改动历史只读 `oracle_v1`，使用 `evolve_oracle.py` 追加反例并封印为 `oracle_v2`（写入 `lineage` 与可选 `--prev-anchor` 回执链）。
 3. 使用 `audit_verdict.py build-fix-prompt --verdict ... --oracle-manifest ...` 生成按严重度排序的销账题面，按精确 `session_id` 唤醒 `solver` 逐条修复后再送新一轮独立复审。
