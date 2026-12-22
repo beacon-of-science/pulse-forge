@@ -70,3 +70,10 @@
 - [x] **`scripts/audit_verdict.py close --strict` 与 `scripts/pulse_status.py`**：区分空状态（`NONE`）、待修订（`REVISION_REQUIRED`）、缺材料（`INCOMPLETE`）、过期/篡改（`STALE`）与可结项（`READY_TO_CLOSE`），防止无 `verified_claims` 或无清单的空壳绿灯自动结项。
 - [x] **`scripts/invoke_research.py` 失败续问零污染**：先完成封印、权限与 HTTP 内联检查再落盘拷贝题面，同文件自拷贝安全跳过。
 - [x] **示例科学表述与校验收紧**：`SMARTED` 与 `QoL_Stress` 的 `reproduce.py` 拒绝 `--n-refits < 1` 并核验共享 `trial`/`dup_cluster_id` 列；修正首页 `QoL_Stress` 组合模型归因表述并补充单因素消融读数。
+
+## v2.2.1 — 结项聚合统一、精确配对置换计数与 Lean 报告新鲜度绑定（已完成）
+
+- [x] **统一结项聚合函数（`audit_verdict.py` / `pulse_status.py`）**：`close` 与状态页共享 `evaluate_lab_closure`，同轮全体裁决聚合不受 `tag` 字典序影响（任一 `RED`/`P0` 必否决）；严格模式要求显式 `evidence_files` 并自动核对主张文本与 JSON 指标文件的数值一致性（篡改后报 `STALE`）。
+- [x] **Lean 报告哈希绑定与契约加固（`verify_lean.py`）**：记录 `target_file_hashes` 与 `signature_contract_sha256` 拦截旧报告顶替新源码/新失败；拒绝纯注释 `.lean` 空契约；将 JSON 契约的 `imports` 正确合并到文件最顶部。
+- [x] **精确双侧固定分数置换（`eval_controls.py permutation`）**：小空间直接枚举、大规模两块配对自动走纯标准库折半动态规划（`exact_paired_dp`）；修复含固定层时的全局补集对称性判断，不再把极小正下界截成 `0.0`。
+- [x] **原生 `null` 拦截与增强 `compare`（`eval_controls.py`）**：JSON `null` 主键/折号在字符串转换前直接拒绝；`compare` 新增 `delta_fold_mean_auroc`、`delta_within_fold_pair_weighted_auroc`、`POOLED_VS_FOLD_CONFLICT`、`NO_VALID_WITHIN_FOLD_AUROC`、阈值记录得失与同折配对人员排序转移矩阵。

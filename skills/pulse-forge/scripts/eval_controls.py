@@ -19,15 +19,27 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left, bisect_right
 import collections
 import csv
 from fractions import Fraction
+from itertools import combinations, product
 import json
 import math
 import pathlib
 import random
 import sys
 from typing import Any
+
+
+def _cell_str(row: dict[str, Any], col: str) -> str:
+    """Extract cell as trimmed string while keeping JSON null / NaN strictly empty (0 -> '0')."""
+    val = row.get(col)
+    if val is None:
+        return ""
+    if isinstance(val, float) and math.isnan(val):
+        return ""
+    return str(val).strip()
 
 
 def load_records(path: pathlib.Path) -> tuple[list[dict[str, Any]], list[str]]:
@@ -56,7 +68,11 @@ def load_records(path: pathlib.Path) -> tuple[list[dict[str, Any]], list[str]]:
 
 
 def parse_binary_label(raw: Any) -> int:
+    if raw is None or isinstance(raw, bool):
+        raise ValueError(f"Expected binary label (0/1), got '{raw}'.")
     s = str(raw).strip()
+    if not s:
+        raise ValueError(f"Expected binary label (0/1), got '{raw}'.")
     if s in ("0", "0.0"):
         return 0
     if s in ("1", "1.0"):
@@ -190,6 +206,190 @@ def _concise_int(value: int) -> int | dict[str, Any]:
     return {"log10": round(math.log10(value), 4), "large_count": True}
 
 
+def _ranks2(scores: list[float]) -> list[int]:
+    """Return doubled mid-ranks as exact integers for tie-safe AUROC counting."""
+    order = sorted(range(len(scores)), key=scores.__getitem__)
+    ranks = [0] * len(order)
+    i = 0
+    while i < len(order):
+        j = i + 1
+        while j < len(order) and scores[order[i]] == scores[order[j]]:
+            j += 1
+        r2 = i + 1 + j
+        for h in range(i, j):
+            ranks[order[h]] = r2
+        i = j
+    return ranks
+
+
+def _pair_counts_dp(
+    choices: list[tuple[list[tuple[int, int]], int]],
+    n: int,
+    diff: int,
+    denom: int,
+    fixed_p: int,
+    fixed_r: int,
+    state_cap: int = 100000,
+) -> tuple[int, int]:
+    """Meet-in-the-middle exact two-sided tail count for balanced/unbalanced 2-block paired designs."""
+    def _hist(parts: list[tuple[list[tuple[int, int]], int]]) -> dict[tuple[int, int], int]:
+        cur: dict[tuple[int, int], int] = {(0, 0): 1}
+        for tokens, k in parts:
+            if k != 1 or len(tokens) != 2:
+                raise ValueError("Paired DP requires each movable stratum to have 2 blocks with 1 per class.")
+            nxt: dict[tuple[int, int], int] = collections.defaultdict(int)
+            for (p, r), mult in cur.items():
+                for w, s in tokens:
+                    nxt[(p + w, r + s)] += mult
+            if len(nxt) > state_cap:
+                raise OverflowError("state_cap")
+            cur = nxt
+        return cur
+
+    mid = len(choices) // 2
+    left = _hist(choices[:mid])
+    right = _hist(choices[mid:])
+    by_n: dict[int, list[tuple[int, int]]] = collections.defaultdict(list)
+    for (p, r), cnt in right.items():
+        by_n[p].append((r, cnt))
+    if len(left) * len(by_n) > 100 * state_cap:
+        raise OverflowError("join_cap")
+    index: dict[int, tuple[list[int], list[int]]] = {}
+    for p, items in by_n.items():
+        values: list[int] = []
+        prefix = [0]
+        for rank_sum, freq in sorted(items):
+            values.append(rank_sum)
+            prefix.append(prefix[-1] + freq)
+        index[p] = (values, prefix)
+
+    extreme = 0
+    for (p1, r1), weight in left.items():
+        for p2, (values, prefix) in index.items():
+            p = fixed_p + p1 + p2
+            cutoff = (diff * p * (n - p) + denom - 1) // denom
+            if cutoff == 0:
+                extreme += weight * prefix[-1]
+                continue
+            center = p * (n + 1) - fixed_r - r1
+            lo = bisect_right(values, center - cutoff)
+            hi = bisect_left(values, center + cutoff)
+            extreme += weight * (prefix[lo] + prefix[-1] - prefix[hi])
+    return extreme, sum(left.values()) * sum(right.values())
+
+
+def _build_strata(
+    y_true: list[int],
+    groups: list[str] | None,
+    blocks: list[str] | None,
+    perm_mode: str,
+) -> list[list[list[int]]]:
+    if perm_mode == "row" or groups is None:
+        return [[[i] for i in range(len(y_true))]]
+    by_group: dict[str, list[int]] = collections.defaultdict(list)
+    for idx, g in enumerate(groups):
+        by_group[g].append(idx)
+    if blocks is not None:
+        strata: list[list[list[int]]] = []
+        for idxs in by_group.values():
+            by_block: dict[str, list[int]] = collections.defaultdict(list)
+            for idx in idxs:
+                by_block[blocks[idx]].append(idx)
+            strata.append(list(by_block.values()))
+        return strata
+    constant_groups = all(len({y_true[i] for i in idxs}) == 1 for idxs in by_group.values())
+    if constant_groups:
+        return [list(by_group.values())]
+    return [[[i] for i in idxs] for idxs in by_group.values()]
+
+
+def _exact_fixed_score_p(
+    y_true: list[int],
+    scores: list[float],
+    groups: list[str] | None,
+    blocks: list[str] | None,
+    perm_mode: str,
+    *,
+    exact_limit: int = 100000,
+    state_cap: int = 100000,
+) -> dict[str, Any] | None:
+    """Compute exact two-sided fixed-score AUROC p-value when feasible (enumeration or paired DP)."""
+    strata = _build_strata(y_true, groups, blocks, perm_mode)
+    ranks = _ranks2(scores)
+    n = len(y_true)
+    np = sum(y_true)
+    rp = sum(r for r, t in zip(ranks, y_true) if t == 1)
+    diff = abs(rp - np * (n + 1))
+    denom = np * (n - np)
+
+    choices: list[tuple[list[tuple[int, int]], int]] = []
+    configs = 1
+    fixed_p = fixed_r = 0
+    for stratum in strata:
+        tokens = [(len(unit), sum(ranks[i] for i in unit)) for unit in stratum]
+        k = sum(y_true[unit[0]] for unit in stratum)
+        configs *= math.comb(len(tokens), k)
+        if k == 0 or k == len(tokens):
+            if k:
+                fixed_p += sum(z[0] for z in tokens)
+                fixed_r += sum(z[1] for z in tokens)
+            continue
+        choices.append((tokens, k))
+
+    if configs <= 1:
+        return None
+
+    if configs <= exact_limit:
+        def _options(tokens: list[tuple[int, int]], k: int) -> Any:
+            inv = 2 * k > len(tokens)
+            total_p = sum(z[0] for z in tokens)
+            total_r = sum(z[1] for z in tokens)
+            for subset in combinations(tokens, len(tokens) - k if inv else k):
+                p_sub = sum(z[0] for z in subset)
+                r_sub = sum(z[1] for z in subset)
+                yield (total_p - p_sub, total_r - r_sub) if inv else (p_sub, r_sub)
+
+        extreme = 0
+        all_aurocs: list[float] = []
+        for combo in product(*(_options(ts, k) for ts, k in choices)):
+            p_val = fixed_p + sum(z[0] for z in combo)
+            r_sum = fixed_r + sum(z[1] for z in combo)
+            if abs(r_sum - p_val * (n + 1)) * denom >= diff * p_val * (n - p_val):
+                extreme += 1
+            if p_val == 0 or p_val == n:
+                all_aurocs.append(0.5)
+            else:
+                all_aurocs.append((r_sum - p_val * (p_val + 1)) / (2.0 * p_val * (n - p_val)))
+        return {
+            "method": "exact_enumerated",
+            "extreme": extreme,
+            "configs": configs,
+            "p_two_sided": float(Fraction(extreme, configs)),
+            "null_aurocs": all_aurocs,
+        }
+
+    if all(k == 1 and len(ts) == 2 for ts, k in choices):
+        try:
+            extreme, seen = _pair_counts_dp(choices, n, diff, denom, fixed_p, fixed_r, state_cap=state_cap)
+        except OverflowError:
+            return None
+        if seen == configs and 0 < extreme <= seen:
+            return {
+                "method": "exact_paired_dp",
+                "extreme": extreme,
+                "configs": configs,
+                "p_two_sided": float(Fraction(extreme, configs)),
+                "null_aurocs": None,
+            }
+    return None
+
+
+def _format_floor_float(floor: Fraction) -> float | None:
+    if floor.denominator.bit_length() <= 1020:
+        return float(floor)
+    return None
+
+
 def _analyze_exchange_design(
     y_true: list[int],
     groups: list[str] | None,
@@ -225,17 +425,16 @@ def _analyze_exchange_design(
             for idx in idxs:
                 by_block[blocks[idx]].append(idx)
             b_keys = sorted(by_block.keys())
-            if len(b_keys) < 2:
-                continue
             b_labels = [y_true[by_block[bk][0]] for bk in b_keys]
             n1 = sum(b_labels)
             n0 = len(b_labels) - n1
-            if n1 == 0 or n0 == 0:
+            # Global label complement holds only if EVERY group (including fixed strata) is balanced.
+            if n0 != n1 or len(b_keys) < 2:
+                all_sym = False
+            if len(b_keys) < 2 or n1 == 0 or n0 == 0:
                 continue
             movable_groups += 1
             assignments *= math.comb(len(b_keys), n1)
-            if n0 != n1:
-                all_sym = False
         complement = movable_groups > 0 and all_sym
         floor = Fraction(2 if complement else 1, assignments)
         return {
@@ -275,12 +474,13 @@ def _analyze_exchange_design(
         sub_labels = [y_true[i] for i in idxs]
         n1 = sum(sub_labels)
         n0 = len(sub_labels) - n1
+        # Any fixed single-class or unbalanced group breaks global label-complement symmetry.
+        if n0 != n1 or n1 == 0 or n0 == 0:
+            all_sym = False
         if n1 == 0 or n0 == 0:
             continue
         movable_groups += 1
         assignments *= math.comb(len(idxs), n1)
-        if n0 != n1:
-            all_sym = False
     complement = movable_groups > 0 and all_sym
     floor = Fraction(2 if complement else 1, assignments)
     return {
@@ -377,7 +577,7 @@ def verify_cross_table_alignment(
     def _index(rows: list[dict[str, Any]], label_name: str) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
         for idx, r in enumerate(rows, start=1):
-            key = str(r.get(id_col, "")).strip()
+            key = _cell_str(r, id_col)
             if not key:
                 raise ValueError(f"CROSS_TABLE_EMPTY_ID: empty '{id_col}' in {label_name} row {idx}.")
             if key in out:
@@ -396,27 +596,27 @@ def verify_cross_table_alignment(
 
     for key in sorted(p_map.keys()):
         pr, rr = p_map[key], r_map[key]
-        py = parse_binary_label(pr.get(pred_y_col, ""))
-        ry = parse_binary_label(rr.get(ref_label_col, ""))
+        py = parse_binary_label(pr.get(pred_y_col))
+        ry = parse_binary_label(rr.get(ref_label_col))
         if py != ry:
             raise ValueError(f"CROSS_TABLE_LABEL_MISMATCH: {id_col}={key} pred={py} ref={ry}")
         if checked_group:
-            pg = str(pr.get(pred_group_col, "")).strip()
-            rg = str(rr.get(eff_ref_group, "")).strip()
+            pg = _cell_str(pr, pred_group_col)
+            rg = _cell_str(rr, eff_ref_group)
             if not pg or not rg:
                 raise ValueError(f"CROSS_TABLE_EMPTY_GROUP: empty group at {id_col}={key} pred='{pg}' ref='{rg}'")
             if pg != rg:
                 raise ValueError(f"CROSS_TABLE_GROUP_MISMATCH: {id_col}={key} pred={pg} ref={rg}")
         if checked_fold:
-            pf = str(pr.get(pred_fold_col, "")).strip()
-            rf = str(rr.get(ref_fold_col, "")).strip()
+            pf = _cell_str(pr, pred_fold_col)
+            rf = _cell_str(rr, ref_fold_col)
             if not pf or not rf:
                 raise ValueError(f"CROSS_TABLE_EMPTY_FOLD: empty fold at {id_col}={key} pred='{pf}' ref='{rf}'")
             if pf != rf:
                 raise ValueError(f"CROSS_TABLE_FOLD_MISMATCH: {id_col}={key} pred={pf} ref={rf}")
         for col in extra_cols:
-            pv = str(pr.get(col, "")).strip()
-            rv = str(rr.get(col, "")).strip()
+            pv = _cell_str(pr, col)
+            rv = _cell_str(rr, col)
             if not pv or not rv:
                 raise ValueError(f"CROSS_TABLE_EMPTY_EXTRA_COL: empty '{col}' at {id_col}={key} pred='{pv}' ref='{rv}'")
             if pv != rv:
@@ -480,8 +680,8 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        y_true = [parse_binary_label(r.get(args.y_col, "")) for r in rows]
-        scores = [float(str(r.get(args.score_col, "")).strip()) for r in rows]
+        y_true = [parse_binary_label(r.get(args.y_col)) for r in rows]
+        scores = [float(_cell_str(r, args.score_col)) for r in rows]
     except ValueError as exc:
         print(json.dumps({"status": "FAIL", "error": str(exc)}), file=sys.stderr)
         return 1
@@ -518,7 +718,7 @@ def cmd_permutation(args: argparse.Namespace) -> int:
 
     groups: list[str] | None = None
     if eff_group_col:
-        groups = [str(r.get(eff_group_col, "")).strip() for r in rows]
+        groups = [_cell_str(r, eff_group_col) for r in rows]
         if any(not g for g in groups):
             print(json.dumps({"status": "FAIL", "error": f"Empty value in group column '{eff_group_col}'."}), file=sys.stderr)
             return 1
@@ -528,7 +728,7 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         if eff_perm_mode != "group" or groups is None:
             print(json.dumps({"status": "FAIL", "error": "--block-col requires group permutation mode and --group-col."}), file=sys.stderr)
             return 1
-        blocks = [str(r.get(args.block_col, "")).strip() for r in rows]
+        blocks = [_cell_str(r, args.block_col) for r in rows]
         if any(not b for b in blocks):
             print(json.dumps({"status": "FAIL", "error": f"Empty value in block column '{args.block_col}'."}), file=sys.stderr)
             return 1
@@ -576,7 +776,9 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         print(json.dumps(err_out, ensure_ascii=False), file=sys.stderr)
         return 1
 
-    exact_floor_float = float(floor) if floor.denominator.bit_length() <= 1000 else None
+    exact_floor_float = _format_floor_float(floor)
+    exact_floor_log10 = round(math.log10(floor.numerator) - math.log10(floor.denominator), 6)
+    exact_floor_fraction = f"{floor.numerator}/{floor.denominator}" if floor.denominator.bit_length() <= 160 else None
     p_below_alpha_possible = floor < Fraction(str(args.alpha))
     if not p_below_alpha_possible:
         warnings.append("EXACT_P_FLOOR_AT_OR_ABOVE_ALPHA")
@@ -595,32 +797,63 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         ]
         group_macro_f1 = sum(gf1s) / len(gf1s)
 
-    rng = random.Random(args.seed)
-    null_aurocs: list[float] = []
-    obs_dev = abs(obs_auroc - 0.5)
-    extreme_count = 0
-    seen_configs: set[tuple[int, ...]] = set()
-    y_orig_tuple = tuple(y_true)
-    unchanged_count = 0
-    track_configs = len(y_true) <= 4096
+    exact_res: dict[str, Any] | None = None
+    if args.p_mode in ("auto", "exact"):
+        exact_res = _exact_fixed_score_p(
+            y_true,
+            scores,
+            groups,
+            blocks,
+            eff_perm_mode,
+            exact_limit=args.exact_limit,
+        )
 
-    for _ in range(args.n_perms):
-        yp = _permute_labels(y_true, groups, blocks, eff_perm_mode, rng)
-        if track_configs:
-            t_yp = tuple(yp)
-            seen_configs.add(t_yp)
-            if t_yp == y_orig_tuple:
+    sampled_p_two_sided: float | None = None
+    if exact_res is not None and exact_res["method"] == "exact_enumerated":
+        p_method = "exact_enumerated"
+        p_two_sided = exact_res["p_two_sided"]
+        null_aurocs = exact_res["null_aurocs"]
+        null_sorted = sorted(null_aurocs)
+        null_mean, null_std = mean_std(null_aurocs)
+        unique_configs: int | None = exact_res["configs"]
+        unchanged_count = 1
+        extreme_out = exact_res["extreme"]
+    else:
+        rng = random.Random(args.seed)
+        null_aurocs = []
+        obs_dev = abs(obs_auroc - 0.5)
+        extreme_count = 0
+        seen_configs: set[tuple[int, ...]] = set()
+        y_orig_tuple = tuple(y_true)
+        unchanged_count = 0
+        track_configs = len(y_true) <= 4096
+
+        for _ in range(args.n_perms):
+            yp = _permute_labels(y_true, groups, blocks, eff_perm_mode, rng)
+            if track_configs:
+                t_yp = tuple(yp)
+                seen_configs.add(t_yp)
+                if t_yp == y_orig_tuple:
+                    unchanged_count += 1
+            elif yp == y_true:
                 unchanged_count += 1
-        elif yp == y_true:
-            unchanged_count += 1
-        pa = compute_auroc(yp, scores)
-        null_aurocs.append(pa)
-        if abs(pa - 0.5) >= obs_dev - 1e-12:
-            extreme_count += 1
+            pa = compute_auroc(yp, scores)
+            null_aurocs.append(pa)
+            if abs(pa - 0.5) >= obs_dev - 1e-12:
+                extreme_count += 1
 
-    p_two_sided = (1.0 + extreme_count) / (args.n_perms + 1.0)
-    null_sorted = sorted(null_aurocs)
-    null_mean, null_std = mean_std(null_aurocs)
+        sampled_p_two_sided = (1.0 + extreme_count) / (args.n_perms + 1.0)
+        null_sorted = sorted(null_aurocs)
+        null_mean, null_std = mean_std(null_aurocs)
+        unique_configs = len(seen_configs) if track_configs else None
+        if exact_res is not None and exact_res["method"] == "exact_paired_dp":
+            p_method = "exact_paired_dp"
+            p_two_sided = exact_res["p_two_sided"]
+            extreme_out = exact_res["extreme"]
+        else:
+            p_method = "monte_carlo"
+            p_two_sided = sampled_p_two_sided
+            extreme_out = extreme_count
 
     significant = bool(p_two_sided < args.alpha)
     direction = "positive" if obs_auroc > 0.5 else ("inverse" if obs_auroc < 0.5 else "neutral")
@@ -639,6 +872,7 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         "significant": significant,
         "direction": direction,
         "evaluation_mode": "fixed_predictions",
+        "p_method": p_method,
         "n_samples": len(y_true),
         "n_pos": sum(y_true),
         "n_neg": len(y_true) - sum(y_true),
@@ -647,10 +881,13 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         "block_col": args.block_col or None,
         "movable_units": movable_units,
         "theoretical_configurations": _concise_int(assignments),
-        "exact_p_lower_bound": round(exact_floor_float, 8) if exact_floor_float is not None else None,
+        "exact_p_lower_bound": exact_floor_float,
+        "exact_p_lower_bound_fraction": exact_floor_fraction,
+        "exact_p_lower_bound_log10": exact_floor_log10,
         "p_below_alpha_possible": p_below_alpha_possible,
-        "unique_sampled_configurations": len(seen_configs) if track_configs else None,
+        "unique_sampled_configurations": unique_configs,
         "unchanged_perm_count": unchanged_count,
+        "extreme_count": extreme_out if (isinstance(extreme_out, int) and extreme_out.bit_length() <= 160) else None,
         "n_perms": args.n_perms,
         "seed": args.seed,
         "alpha": args.alpha,
@@ -659,7 +896,8 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         "auroc_delta_from_chance": round(obs_auroc - 0.5, 6),
         "macro_f1": round(macro_f1, 6),
         "group_macro_f1": round(group_macro_f1, 6) if group_macro_f1 is not None else None,
-        "p_two_sided": round(p_two_sided, 6),
+        "p_two_sided": round(p_two_sided, 12) if p_method != "monte_carlo" else round(p_two_sided, 6),
+        "sampled_p_two_sided": round(sampled_p_two_sided, 6) if sampled_p_two_sided is not None else None,
         "null_mean": round(null_mean, 6),
         "null_std": round(null_std, 6),
         "null_q025": round(quantile_linear(null_sorted, 0.025), 6),
@@ -718,7 +956,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     def _index_unique(rows: list[dict[str, Any]], tag: str) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
         for idx, r in enumerate(rows, start=1):
-            key = str(r.get(args.id_col, "")).strip()
+            key = _cell_str(r, args.id_col)
             if not key:
                 raise ValueError(f"COMPARE_EMPTY_ID: empty '{args.id_col}' in {tag} row {idx}.")
             if key in out:
@@ -736,27 +974,29 @@ def cmd_compare(args: argparse.Namespace) -> int:
         s_cand: list[float] = []
         s_base: list[float] = []
         folds: list[str] = []
+        groups: list[str] = []
 
         for key in sorted(c_map.keys()):
             cr, br = c_map[key], b_map[key]
-            yc = parse_binary_label(cr.get(args.y_col, ""))
-            yb = parse_binary_label(br.get(args.y_col, ""))
+            yc = parse_binary_label(cr.get(args.y_col))
+            yb = parse_binary_label(br.get(args.y_col))
             if yc != yb:
                 raise ValueError(f"COMPARE_LABEL_MISMATCH at {args.id_col}={key}: cand={yc} base={yb}")
-            sc = float(str(cr.get(args.score_col, "")).strip())
-            sb = float(str(br.get(args.baseline_score_col, "")).strip())
+            sc = float(_cell_str(cr, args.score_col))
+            sb = float(_cell_str(br, args.baseline_score_col))
             if not (math.isfinite(sc) and math.isfinite(sb)):
                 raise ValueError(f"COMPARE_NONFINITE_SCORE at {args.id_col}={key}.")
             if args.group_col:
-                gc = str(cr.get(args.group_col, "")).strip()
-                gb = str(br.get(args.group_col, "")).strip()
+                gc = _cell_str(cr, args.group_col)
+                gb = _cell_str(br, args.group_col)
                 if not gc or not gb:
                     raise ValueError(f"COMPARE_EMPTY_GROUP at {args.id_col}={key}.")
                 if gc != gb:
                     raise ValueError(f"COMPARE_GROUP_MISMATCH at {args.id_col}={key}: cand={gc} base={gb}")
+                groups.append(gc)
             if args.fold_col:
-                fc = str(cr.get(args.fold_col, "")).strip()
-                fb = str(br.get(args.fold_col, "")).strip()
+                fc = _cell_str(cr, args.fold_col)
+                fb = _cell_str(br, args.fold_col)
                 if not fc or not fb:
                     raise ValueError(f"COMPARE_EMPTY_FOLD at {args.id_col}={key}.")
                 if fc != fb:
@@ -781,21 +1021,50 @@ def cmd_compare(args: argparse.Namespace) -> int:
     if (delta_auc > 1e-12 and delta_f1 < -1e-12) or (delta_auc < -1e-12 and delta_f1 > 1e-12):
         warnings.append("METRIC_DIRECTION_CONFLICT")
 
+    # Threshold record-level transition counts
+    rec_changes: dict[str, dict[str, int]] = {
+        "0": {"both_correct": 0, "gained": 0, "lost": 0, "both_wrong": 0},
+        "1": {"both_correct": 0, "gained": 0, "lost": 0, "both_wrong": 0},
+    }
+    for yt, sb, sc in zip(y_true, s_base, s_cand):
+        b_ok = int(sb >= args.threshold) == yt
+        c_ok = int(sc >= args.threshold) == yt
+        slot = ("both_correct" if c_ok else "lost") if b_ok else ("gained" if c_ok else "both_wrong")
+        rec_changes[str(yt)][slot] += 1
+    net_gained = sum(v["gained"] - v["lost"] for v in rec_changes.values())
+
     fold_deltas: list[dict[str, Any]] = []
     wins = ties = losses = 0
+    valid_auroc_folds = 0
+    skipped_folds = 0
+    valid_fold_da: list[float] = []
+    within_fold_pairs = 0
+    within_fold_weighted_sum = 0.0
+    n_pos_total = sum(y_true)
+    total_pairs = n_pos_total * (len(y_true) - n_pos_total)
+    eval_split_type = "pooled_unsplit"
+
     if args.fold_col:
         by_fold: dict[str, list[int]] = collections.defaultdict(list)
         for idx, fk in enumerate(folds):
             by_fold[fk].append(idx)
+        eval_split_type = "single_holdout" if len(by_fold) == 1 else "multi_fold_oof"
         for fk in sorted(by_fold.keys()):
             idxs = by_fold[fk]
             fy = [y_true[i] for i in idxs]
             if len(set(fy)) < 2:
+                skipped_folds += 1
                 fold_deltas.append({"fold": fk, "n": len(idxs), "skipped": "SINGLE_CLASS_FOLD"})
                 continue
+            valid_auroc_folds += 1
             fc_auc = compute_auroc(fy, [s_cand[i] for i in idxs])
             fb_auc = compute_auroc(fy, [s_base[i] for i in idxs])
             d_auc = fc_auc - fb_auc
+            valid_fold_da.append(d_auc)
+            fp_cnt = sum(fy)
+            pairs_k = fp_cnt * (len(fy) - fp_cnt)
+            within_fold_pairs += pairs_k
+            within_fold_weighted_sum += pairs_k * d_auc
             if d_auc > 1e-12:
                 wins += 1
             elif d_auc < -1e-12:
@@ -811,6 +1080,47 @@ def cmd_compare(args: argparse.Namespace) -> int:
                     "delta_auroc": round(d_auc, 6),
                 }
             )
+        if valid_auroc_folds == 0:
+            warnings.append("NO_VALID_WITHIN_FOLD_AUROC")
+        elif skipped_folds > 0:
+            warnings.append("PARTIAL_SINGLE_CLASS_FOLDS_SKIPPED")
+
+    delta_fold_mean = (sum(valid_fold_da) / len(valid_fold_da)) if valid_fold_da else None
+    delta_within_weighted = (within_fold_weighted_sum / within_fold_pairs) if within_fold_pairs > 0 else None
+    if delta_fold_mean is not None and valid_auroc_folds >= 2:
+        if (delta_auc > 1e-12 and delta_fold_mean < -1e-12) or (delta_auc < -1e-12 and delta_fold_mean > 1e-12):
+            warnings.append("POOLED_VS_FOLD_CONFLICT")
+
+    # Optional within-subject paired ranking summary when each group has exactly one 0 and one 1 in the same fold
+    paired_summary: dict[str, Any] | None = None
+    if args.group_col:
+        by_grp: dict[str, dict[int, tuple[str, float, float]]] = collections.defaultdict(dict)
+        pair_ok = True
+        for i, g in enumerate(groups):
+            yt = y_true[i]
+            if yt in by_grp[g]:
+                pair_ok = False
+                break
+            by_grp[g][yt] = (folds[i] if args.fold_col else "", s_base[i], s_cand[i])
+        if pair_ok and by_grp and all(set(v.keys()) == {0, 1} and v[0][0] == v[1][0] for v in by_grp.values()):
+            def _grade(d: float) -> str:
+                return "win" if d > 0 else ("loss" if d < 0 else "tie")
+            order = ("win", "tie", "loss")
+            grid = {u: {v: 0 for v in order} for u in order}
+            for mp in by_grp.values():
+                _, b0, c0 = mp[0]
+                _, b1, c1 = mp[1]
+                grid[_grade(b1 - b0)][_grade(c1 - c0)] += 1
+            base_wins = sum(grid["win"].values())
+            cand_wins = sum(r["win"] for r in grid.values())
+            paired_summary = {
+                "people": len(by_grp),
+                "strict_wins_baseline": base_wins,
+                "strict_wins_candidate": cand_wins,
+                "extra_strict_wins": cand_wins - base_wins,
+                "changed_pair_order": sum(sum(r.values()) - r[k] for k, r in grid.items()),
+                "transition_matrix": grid,
+            }
 
     factors = [f.strip() for f in (args.changed_factors or []) if f.strip()]
     required_ablations: list[str] = []
@@ -829,15 +1139,24 @@ def cmd_compare(args: argparse.Namespace) -> int:
         "command": "compare",
         "status": "PASS",
         "matched_rows": len(y_true),
+        "evaluation_split_type": eval_split_type,
         "threshold": args.threshold,
         "candidate": {"file": str(cand_path), "auroc": round(cand_auc, 6), "macro_f1": round(cand_f1, 6)},
         "baseline": {"file": str(base_path), "auroc": round(base_auc, 6), "macro_f1": round(base_f1, 6)},
         "delta_auroc": round(delta_auc, 6),
         "delta_macro_f1": round(delta_f1, 6),
+        "delta_fold_mean_auroc": round(delta_fold_mean, 6) if delta_fold_mean is not None else None,
+        "delta_within_fold_pair_weighted_auroc": round(delta_within_weighted, 6) if delta_within_weighted is not None else None,
+        "within_fold_pairs": within_fold_pairs if args.fold_col else None,
+        "total_pairs": total_pairs,
+        "valid_auroc_folds": valid_auroc_folds if args.fold_col else None,
+        "skipped_single_class_folds": skipped_folds if args.fold_col else None,
         "fold_auroc_wins": wins if args.fold_col else None,
         "fold_auroc_ties": ties if args.fold_col else None,
         "fold_auroc_losses": losses if args.fold_col else None,
         "fold_deltas": fold_deltas,
+        "threshold_record_changes": {**rec_changes, "net_gained_records": net_gained},
+        "paired_subject_ranking": paired_summary,
         "changed_factors": factors,
         "attribution_status": attribution_status,
         "required_ablations": required_ablations,
@@ -1004,6 +1323,8 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--threshold", type=float, default=0.5)
     pp.add_argument("--n-perms", type=int, default=200)
     pp.add_argument("--seed", type=int, default=42)
+    pp.add_argument("--p-mode", choices=("auto", "exact", "monte-carlo"), default="auto", help="Exact enumeration/paired-DP when feasible in 'auto' mode.")
+    pp.add_argument("--exact-limit", type=int, default=100000, help="Maximum configuration count for direct exact enumeration.")
     pp.add_argument("--perm-mode", choices=("auto", "row", "group"), default="auto", help="Defaults to 'group' when --group-col is given, else 'row'.")
     pp.add_argument("--alpha", type=float, default=0.05)
     pp.add_argument("--reference-file", default="", help="Optional reference split/feature table to enforce strict 1:1 ID/label/group/fold alignment.")

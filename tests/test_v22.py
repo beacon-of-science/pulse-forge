@@ -609,6 +609,190 @@ class PulseForgeV22Tests(unittest.TestCase):
         self.assertEqual(d_qol["verdict_schema_status"], "PASS")
         self.assertEqual(d_qol["verdict_status"], "REVISION_REQUIRED")
 
+    # --- 8. v2.2.1 regression checks (same-round veto, claim drift, Lean freshness/imports, exact perm, JSON null) ---
+    def test_v221_closure_exact_perm_and_compare_edges(self) -> None:
+        # 1. Same-round RED beats GREEN regardless of tag alphabetical order; metrics drift -> STALE
+        lab = self.tmp / "v221_lab"
+        oracle = lab / "oracle"
+        oracle.mkdir(parents=True)
+        (oracle / "case.txt").write_text("v1\n", encoding="utf-8")
+        seal_m = lab / "manifests" / "oracle.json"
+        self.assertEqual(self._run_py(SEAL_ORACLE_SCRIPT, "seal", oracle, "--out", seal_m).returncode, 0)
+        rh = json.loads(seal_m.read_text(encoding="utf-8"))["root_hash"]
+
+        metrics_f = lab / "metrics.json"
+        metrics_f.write_text(json.dumps({"auroc": 0.80}), encoding="utf-8")
+        base_v = {
+            "schema": "pulse-forge.audit-verdict.v1",
+            "tag": "AUDIT_B",
+            "track": "empirical",
+            "round": 2,
+            "created_at_utc": "2026-12-22T02:00:00Z",
+            "light": "GREEN",
+            "evidence_level": "L2",
+            "summary": "Round 2 test",
+            "seal_verified": True,
+            "blocking_issues": [],
+            "verified_claims": ["AUROC for this run was 0.80"],
+            "next_actions": [],
+            "manifest_root_hashes": {"oracle.json": rh},
+        }
+        v_main = lab / "audit_verdict_main.json"
+        v_main.write_text(json.dumps(base_v), encoding="utf-8")
+        # Without evidence_files, strict close returns INCOMPLETE
+        r_no_ev = self._run_py(AUDIT_VERDICT_SCRIPT, "close", lab, "--strict")
+        self.assertEqual(r_no_ev.returncode, 1)
+        self.assertEqual(json.loads(r_no_ev.stderr)["closure_decision"], "INCOMPLETE")
+
+        # Add evidence_files -> READY_TO_CLOSE
+        base_v["evidence_files"] = ["metrics.json"]
+        v_main.write_text(json.dumps(base_v), encoding="utf-8")
+        self.assertEqual(self._run_py(AUDIT_VERDICT_SCRIPT, "close", lab, "--strict").returncode, 0)
+
+        # Mutate metrics.json from 0.80 -> 0.51 -> STALE in both close and pulse_status
+        metrics_f.write_text(json.dumps({"auroc": 0.51}), encoding="utf-8")
+        r_drift = self._run_py(AUDIT_VERDICT_SCRIPT, "close", lab, "--strict")
+        self.assertEqual(r_drift.returncode, 1)
+        self.assertEqual(json.loads(r_drift.stderr)["closure_decision"], "STALE")
+        r_st_drift = json.loads(self._run_py(PULSE_STATUS_SCRIPT, lab, "--json").stdout)
+        self.assertEqual(r_st_drift["verdict_status"], "STALE")
+        metrics_f.write_text(json.dumps({"auroc": 0.80}), encoding="utf-8")
+
+        # Same-round RED with earlier tag AUDIT_A must veto GREEN AUDIT_B
+        v_red = lab / "audit_verdict_second.json"
+        red_doc = {
+            **base_v,
+            "tag": "AUDIT_A",
+            "light": "RED",
+            "verified_claims": [],
+            "blocking_issues": [
+                {
+                    "id": "D1",
+                    "severity": "P0",
+                    "title": "Bad unit",
+                    "location": "metrics.json",
+                    "repro_cmd": "check",
+                    "evidence": "counterexample",
+                    "status": "OPEN",
+                }
+            ],
+        }
+        v_red.write_text(json.dumps(red_doc), encoding="utf-8")
+        r_veto = self._run_py(AUDIT_VERDICT_SCRIPT, "close", lab, "--strict")
+        self.assertEqual(r_veto.returncode, 1)
+        self.assertEqual(json.loads(r_veto.stderr)["closure_decision"], "VETOED")
+        self.assertEqual(json.loads(self._run_py(PULSE_STATUS_SCRIPT, lab, "--json").stdout)["verdict_status"], "VETOED")
+
+        # 2. Lean comment-only contract rejected + top-level import ordering
+        lean_f = self.tmp / "ord.lean"
+        lean_f.write_text("theorem requested (n : Nat) : n + 0 = n := by rfl\n", encoding="utf-8")
+        comment_contract = self.tmp / "comment_only.lean"
+        comment_contract.write_text("-- only a comment\n", encoding="utf-8")
+        lean_stub = self.tmp / "stub_lean_v221.py"
+        lean_stub.write_text(
+            "import pathlib, sys\n"
+            "txt = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')\n"
+            "if 'import Std' in txt:\n"
+            "    first_code = next(ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith('--'))\n"
+            "    if not first_code.startswith('import '):\n"
+            "        print('import must be at beginning of file', file=sys.stderr)\n"
+            "        sys.exit(1)\n"
+            "if '#print axioms requested' in txt:\n"
+            "    print(\"'requested' does not depend on any axioms\")\n",
+            encoding="utf-8",
+        )
+        r_cmt = self._run_py(VERIFY_LEAN_SCRIPT, lean_f, "--lean-bin", lean_stub, "--expected-signatures", comment_contract)
+        self.assertEqual(r_cmt.returncode, 1)
+        self.assertFalse(json.loads(r_cmt.stderr)["signature_verified"])
+
+        sig_imp = self.tmp / "sig_std.json"
+        sig_imp.write_text(
+            json.dumps({"theorems": {"requested": "∀ n : Nat, n + 0 = n"}, "imports": ["Std"]}),
+            encoding="utf-8",
+        )
+        r_imp = self._run_py(VERIFY_LEAN_SCRIPT, lean_f, "--lean-bin", lean_stub, "--expected-signatures", sig_imp)
+        self.assertEqual(r_imp.returncode, 0, r_imp.stderr)
+        d_imp = json.loads(r_imp.stdout)
+        self.assertTrue(d_imp["signature_verified"])
+        self.assertIn(str(lean_f.resolve()), d_imp["target_file_hashes"])
+
+        # Real Lean check for top-level import Std and formal stale report rejection
+        real_lean = self._find_real_lean()
+        if real_lean:
+            r_real_imp = self._run_py(VERIFY_LEAN_SCRIPT, lean_f, "--lean-bin", real_lean, "--expected-signatures", sig_imp)
+            self.assertEqual(r_real_imp.returncode, 0, r_real_imp.stderr)
+
+        # 3. Exact permutation for 5 pairs (0.0625 regardless of seed), 5 pairs + 1 fixed (1/32), QoL non-zero floor + exact DP
+        five_p = self.tmp / "five_pairs.csv"
+        _dump_csv(
+            five_p,
+            [{"id": 2 * i + j, "group": i, "trial": "AB"[j], "y_true": j, "y_score": 0.2 + 0.6 * j}
+             for i in range(5) for j in (0, 1)],
+        )
+        r_5p = self._run_py(
+            EVAL_CONTROLS_SCRIPT, "permutation", five_p, "--group-col", "group", "--block-col", "trial",
+            "--n-perms", 200, "--seed", 19,
+        )
+        self.assertEqual(r_5p.returncode, 0, r_5p.stderr)
+        d_5p = json.loads(r_5p.stdout)
+        self.assertEqual(d_5p["p_method"], "exact_enumerated")
+        self.assertAlmostEqual(d_5p["p_two_sided"], 0.0625, places=8)
+        self.assertEqual(d_5p["status"], "NOT_SIGNIFICANT")
+
+        five_fixed = self.tmp / "five_fixed.csv"
+        _dump_csv(
+            five_fixed,
+            [{"id": 2 * i + j, "group": i, "trial": "AB"[j], "y_true": j, "y_score": 0.2 + 0.6 * j}
+             for i in range(5) for j in (0, 1)]
+            + [{"id": 10, "group": 5, "trial": "A", "y_true": 0, "y_score": 0.2}],
+        )
+        r_5f = self._run_py(
+            EVAL_CONTROLS_SCRIPT, "permutation", five_fixed, "--group-col", "group", "--block-col", "trial", "--n-perms", 200
+        )
+        self.assertEqual(r_5f.returncode, 0, r_5f.stderr)
+        d_5f = json.loads(r_5f.stdout)
+        self.assertAlmostEqual(d_5f["exact_p_lower_bound"], 0.03125, places=8)
+        self.assertTrue(d_5f["p_below_alpha_possible"])
+        self.assertAlmostEqual(d_5f["p_two_sided"], 0.03125, places=8)
+
+        r_qol_p = self._run_py(
+            EVAL_CONTROLS_SCRIPT, "permutation", REPO_ROOT / "examples" / "empirical-qol-stress" / "oof_preds_primary.csv",
+            "--group-col", "subject_id", "--n-perms", 200,
+        )
+        self.assertEqual(r_qol_p.returncode, 0, r_qol_p.stderr)
+        d_qol_p = json.loads(r_qol_p.stdout)
+        self.assertGreater(d_qol_p["exact_p_lower_bound"], 0.0)
+        self.assertEqual(d_qol_p["p_method"], "exact_paired_dp")
+        self.assertAlmostEqual(d_qol_p["p_two_sided"], 0.000681629397, places=9)
+
+        # 4. JSON null ID/fold rejected; all-single-class-folds warns; paired ranking summary populated
+        null_j = self.tmp / "null_id.json"
+        null_j.write_text(
+            json.dumps([
+                {"id": None, "subject_id": 0, "fold": 0, "y_true": 0, "y_score": 0.2},
+                {"id": 1, "subject_id": 0, "fold": 0, "y_true": 1, "y_score": 0.8},
+            ]),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._run_py(EVAL_CONTROLS_SCRIPT, "compare", null_j, "--baseline-file", null_j, "--id-col", "id").returncode,
+            1,
+        )
+        sc_j = self.tmp / "single_class_folds.json"
+        sc_j.write_text(
+            json.dumps([
+                {"id": 0, "subject_id": 0, "fold": 0, "y_true": 0, "y_score": 0.2},
+                {"id": 1, "subject_id": 1, "fold": 0, "y_true": 0, "y_score": 0.3},
+                {"id": 2, "subject_id": 2, "fold": 1, "y_true": 1, "y_score": 0.8},
+                {"id": 3, "subject_id": 3, "fold": 1, "y_true": 1, "y_score": 0.9},
+            ]),
+            encoding="utf-8",
+        )
+        d_sc = json.loads(
+            self._run_py(EVAL_CONTROLS_SCRIPT, "compare", sc_j, "--baseline-file", sc_j, "--id-col", "id", "--fold-col", "fold").stdout
+        )
+        self.assertIn("NO_VALID_WITHIN_FOLD_AUROC", d_sc["warnings"])
+
 
 if __name__ == "__main__":
     unittest.main()

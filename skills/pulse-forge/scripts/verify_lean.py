@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import pathlib
@@ -286,6 +287,50 @@ def _run_cmd(argv: list[str], cwd: pathlib.Path) -> subprocess.CompletedProcess[
 
 SIGNATURE_SCHEMA = "pulse-forge.lean-signatures.v1"
 LEAN_THM_NAME_RE = re.compile(r"^[A-Za-z0-9_'.«»]+$")
+LEAN_CONTRACT_DECL_RE = re.compile(r"\b(?:example|theorem|lemma|def|abbrev|opaque)\b|#check\b")
+LEAN_IDENT_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_'.]*")
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _merge_top_level_imports(source_body: str, extra_imports: list[str]) -> str:
+    """Insert extra `import ...` statements at the top of a Lean file before declarations."""
+    clean_extras = [m.strip() for m in extra_imports if m and m.strip()]
+    if not clean_extras:
+        return source_body
+
+    lines = source_body.splitlines()
+    existing_imports: set[str] = set()
+    insert_at = 0
+    for idx, raw_line in enumerate(lines):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("--"):
+            continue
+        if stripped.startswith("import "):
+            mod_name = stripped[len("import ") :].strip().split()[0]
+            existing_imports.add(mod_name)
+            insert_at = idx + 1
+            continue
+        break
+
+    to_add = [f"import {m}" for m in clean_extras if m not in existing_imports]
+    if not to_add:
+        return source_body
+
+    if insert_at == 0:
+        return "\n".join(to_add) + "\n\n" + source_body
+    head = lines[:insert_at]
+    tail = lines[insert_at:]
+    return "\n".join(head + to_add + tail) + "\n"
 
 
 def scan_text_violations(raw_text: str, label: str) -> list[dict[str, Any]]:
@@ -320,7 +365,19 @@ def load_signature_contract(path: pathlib.Path) -> tuple[str, dict[str, Any]]:
         if contract_violations:
             rules = sorted({v["rule"] for v in contract_violations})
             raise ValueError(f"SIGNATURE_CONTRACT_VIOLATION: forbidden construct(s) {rules} in {path.name}")
-        return "lean", {"raw_lean": raw_text, "theorems": {}, "imports": [], "preamble": ""}
+        cleaned = strip_lean_comments_and_strings(raw_text)
+        if not cleaned.strip() or not LEAN_CONTRACT_DECL_RE.search(cleaned):
+            raise ValueError(
+                f"SIGNATURE_EMPTY_CONTRACT: .lean contract '{path.name}' contains no executable type assertions after stripping comments."
+            )
+        ident_tokens = set(LEAN_IDENT_TOKEN_RE.findall(cleaned))
+        return "lean", {
+            "raw_lean": raw_text,
+            "theorems": {},
+            "imports": [],
+            "preamble": "",
+            "ident_tokens": ident_tokens,
+        }
 
     if suffix != ".json":
         raise ValueError(f"SIGNATURE_UNSUPPORTED_FORMAT: expected .json or .lean, got '{path.suffix}'.")
@@ -405,12 +462,24 @@ def verify_signatures(
     prefix_body: str,
     sig_kind: str,
     sig_data: dict[str, Any],
+    requested_theorems: list[str] | None = None,
 ) -> tuple[bool, list[dict[str, str]], list[str]]:
     """Run kernel type checks against frozen theorem signatures."""
     mismatches: list[dict[str, str]] = []
     errors: list[str] = []
 
     if sig_kind == "lean":
+        if requested_theorems:
+            tokens: set[str] = sig_data.get("ident_tokens", set())
+            uncovered = [
+                t for t in requested_theorems
+                if t not in tokens and t.rsplit(".", 1)[-1] not in tokens
+            ]
+            if len(uncovered) == len(requested_theorems):
+                msg = f"SIGNATURE_UNCOVERED_THEOREMS: .lean contract does not reference any requested theorem(s): {requested_theorems}"
+                mismatches.append({"theorem": ",".join(requested_theorems), "expected_type": "<lean contract>", "error": msg})
+                errors.append(msg)
+                return False, mismatches, errors
         check_body = prefix_body + "\n" + sig_data["raw_lean"] + "\n"
         res = _run_lean_snippet(runner, cwd, check_body)
         if res.returncode != 0:
@@ -420,9 +489,10 @@ def verify_signatures(
             return False, mismatches, errors
         return True, mismatches, errors
 
-    extra_imports = "\n".join(f"import {m}" for m in sig_data.get("imports", []))
+    extra_imports = list(sig_data.get("imports", []))
     preamble = sig_data.get("preamble", "")
-    header_parts = [p for p in (prefix_body, extra_imports, preamble) if p.strip()]
+    ordered_prefix = _merge_top_level_imports(prefix_body, extra_imports)
+    header_parts = [p for p in (ordered_prefix, preamble) if p.strip()]
     base_prefix = "\n\n".join(header_parts)
     theorems: dict[str, dict[str, str]] = sig_data["theorems"]
 
@@ -532,12 +602,28 @@ def main(argv: list[str] | None = None) -> int:
     sig_data: dict[str, Any] = {}
     check_theorems: list[str] = list(args.theorems)
 
+    signature_contract_path: str | None = None
+    signature_contract_sha256: str | None = None
+    target_file_hashes: dict[str, str] = {}
+    for fp in lean_files:
+        try:
+            target_file_hashes[str(fp.resolve())] = sha256_file(fp)
+        except OSError:
+            pass
+
     if args.expected_signatures:
+        sig_p = pathlib.Path(args.expected_signatures).resolve()
+        signature_contract_path = str(sig_p)
+        if sig_p.is_file():
+            try:
+                signature_contract_sha256 = sha256_file(sig_p)
+            except OSError:
+                pass
         if args.static_only:
             errors.append("SIGNATURE_CHECK_REQUIRES_COMPILER: --expected-signatures cannot be used with --static-only.")
         else:
             try:
-                sig_kind, sig_data = load_signature_contract(pathlib.Path(args.expected_signatures).resolve())
+                sig_kind, sig_data = load_signature_contract(sig_p)
                 if sig_kind == "json":
                     seen_t = set(check_theorems)
                     for tn in sig_data["theorems"].keys():
@@ -545,6 +631,8 @@ def main(argv: list[str] | None = None) -> int:
                             check_theorems.append(tn)
                             seen_t.add(tn)
             except (OSError, ValueError, json.JSONDecodeError) as exc:
+                signature_checked = True
+                signature_verified = False
                 errors.append(str(exc))
 
     if not args.static_only and not any(e.startswith(("SIGNATURE_FILE_", "SIGNATURE_CONTRACT_", "SIGNATURE_INVALID_", "SIGNATURE_SCHEMA_", "SIGNATURE_EMPTY_", "SIGNATURE_UNSUPPORTED_")) for e in errors):
@@ -577,7 +665,7 @@ def main(argv: list[str] | None = None) -> int:
                 if build_ok and sig_kind:
                     signature_checked = True
                     sig_ok, signature_mismatches, sig_errs = verify_signatures(
-                        [*lake_runner, "env", "lean"], target, prefix_body, sig_kind, sig_data
+                        [*lake_runner, "env", "lean"], target, prefix_body, sig_kind, sig_data, requested_theorems=check_theorems
                     )
                     signature_verified = sig_ok
                     errors.extend(sig_errs)
@@ -605,7 +693,7 @@ def main(argv: list[str] | None = None) -> int:
                     if build_ok and sig_kind:
                         signature_checked = True
                         sig_ok, signature_mismatches, sig_errs = verify_signatures(
-                            lean_runner, base_dir, orig, sig_kind, sig_data
+                            lean_runner, base_dir, orig, sig_kind, sig_data, requested_theorems=check_theorems
                         )
                         signature_verified = sig_ok
                         errors.extend(sig_errs)
@@ -629,7 +717,7 @@ def main(argv: list[str] | None = None) -> int:
                     if build_ok and sig_kind:
                         signature_checked = True
                         sig_ok, signature_mismatches, sig_errs = verify_signatures(
-                            lean_runner, base_dir, joined, sig_kind, sig_data
+                            lean_runner, base_dir, joined, sig_kind, sig_data, requested_theorems=check_theorems
                         )
                         signature_verified = sig_ok
                         errors.extend(sig_errs)
@@ -664,6 +752,9 @@ def main(argv: list[str] | None = None) -> int:
         "signature_checked": signature_checked,
         "signature_verified": signature_verified,
         "signature_mismatches": signature_mismatches,
+        "signature_contract": signature_contract_path,
+        "signature_contract_sha256": signature_contract_sha256,
+        "target_file_hashes": target_file_hashes,
         "allowed_axioms": sorted(allowed_set),
         "static_violations": violations,
         "theorem_axioms": theorem_axioms,
