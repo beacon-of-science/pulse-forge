@@ -62,7 +62,7 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" collapse-check --input
 # Lean 4 编译器硬闸门（静态违禁词 + 可选冷构建 + #print axioms 白名单；支持带撇号定理名）
 python3 -B -X utf8 "<SKILL_DIR>/scripts/verify_lean.py" "<LEAN_PROJECT_OR_FILE>" \
   --cold-build \
-  --theorems main_theorem helper_thm' \
+  --theorems main_theorem "helper_thm'" \
   --out "<LAB_ROOT>/lean_verify_stage1.json"
 
 # 结构化裁决单（强制 OPEN P0 => RED；区分 schema_valid 与 release_ready）

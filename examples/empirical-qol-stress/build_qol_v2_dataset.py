@@ -309,8 +309,14 @@ def main(argv: list[str] | None = None) -> int:
     summary = {
         "source": "QoL_Stress v1.1 (Zenodo 24345701, CC-BY-4.0)",
         "paired_before_dedup_subjects": len(paired_sids),
-        "duplicate_hash_pairs_found": len(dup_clusters_info),
+        "duplicate_groups_found": len(dup_clusters_info),
+        "duplicate_record_pairs_found": sum(
+            len(c["subjects"]) * (len(c["subjects"]) - 1) // 2 for c in dup_clusters_info
+        ),
+        "duplicate_subjects_involved": len({s for c in dup_clusters_info for s in c["subjects"]}),
+        "duplicate_connected_components": sum(1 for v in comp_map.values() if len(v) > 1),
         "duplicate_clusters": dup_clusters_info,
+        "dropped_duplicate_subjects_count": len(dropped_dup_sids),
         "dropped_duplicate_subjects": dropped_dup_sids,
         "canonical_unique_subjects": len(canonical_sids),
         "canonical_records": len(dedup_rows),

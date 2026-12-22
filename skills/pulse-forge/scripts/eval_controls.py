@@ -180,6 +180,100 @@ def _permute_labels(
     return perm
 
 
+def verify_cross_table_alignment(
+    pred_rows: list[dict[str, Any]],
+    pred_cols: list[str],
+    *,
+    reference_file: str,
+    id_col: str,
+    pred_y_col: str,
+    ref_label_col: str,
+    pred_group_col: str,
+    ref_group_col: str,
+    pred_fold_col: str,
+    ref_fold_col: str,
+    scores: list[float],
+    prob_bounds: bool,
+) -> dict[str, Any]:
+    """Verify strict 1:1 ID, label, group, and fold alignment against a reference table."""
+    if prob_bounds and any(s < 0.0 or s > 1.0 for s in scores):
+        raise ValueError("CROSS_TABLE_PROB_OUT_OF_BOUNDS: scores must lie within [0.0, 1.0] when --prob-bounds is set.")
+
+    if not id_col:
+        raise ValueError("CROSS_TABLE_MISSING_ID_COL: --reference-file requires --id-col.")
+    ref_path = pathlib.Path(reference_file).resolve()
+    if not ref_path.is_file():
+        raise ValueError(f"CROSS_TABLE_REF_NOT_FOUND: {ref_path}")
+
+    ref_rows, ref_cols = load_records(ref_path)
+    if not ref_rows:
+        raise ValueError("CROSS_TABLE_EMPTY_REF: reference file contains zero rows.")
+
+    req_pred = [id_col, pred_y_col]
+    req_ref = [id_col, ref_label_col]
+    eff_ref_group = ref_group_col or (pred_group_col if pred_group_col and pred_group_col in ref_cols else "")
+    if eff_ref_group and pred_group_col:
+        req_pred.append(pred_group_col)
+        req_ref.append(eff_ref_group)
+    if ref_fold_col and pred_fold_col:
+        req_pred.append(pred_fold_col)
+        req_ref.append(ref_fold_col)
+    elif bool(ref_fold_col) != bool(pred_fold_col):
+        raise ValueError("CROSS_TABLE_FOLD_FLAG_MISMATCH: specify both --ref-fold-col and --pred-fold-col together.")
+
+    miss_p = [c for c in req_pred if c not in pred_cols]
+    miss_r = [c for c in req_ref if c not in ref_cols]
+    if miss_p:
+        raise ValueError(f"CROSS_TABLE_MISSING_PRED_COL: {miss_p}")
+    if miss_r:
+        raise ValueError(f"CROSS_TABLE_MISSING_REF_COL: {miss_r}")
+
+    def _index(rows: list[dict[str, Any]], label_name: str) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for idx, r in enumerate(rows, start=1):
+            key = str(r.get(id_col, "")).strip()
+            if not key:
+                raise ValueError(f"CROSS_TABLE_EMPTY_ID: empty '{id_col}' in {label_name} row {idx}.")
+            if key in out:
+                raise ValueError(f"CROSS_TABLE_DUPLICATE_ID: duplicate '{id_col}={key}' in {label_name}.")
+            out[key] = r
+        return out
+
+    p_map = _index(pred_rows, "predictions")
+    r_map = _index(ref_rows, "reference")
+    if set(p_map.keys()) != set(r_map.keys()):
+        missing_in_pred = sorted(set(r_map.keys()) - set(p_map.keys()))[:5]
+        extra_in_pred = sorted(set(p_map.keys()) - set(r_map.keys()))[:5]
+        raise ValueError(
+            f"CROSS_TABLE_ID_MISMATCH: missing_in_pred={missing_in_pred} extra_in_pred={extra_in_pred}"
+        )
+
+    for key in sorted(p_map.keys()):
+        pr, rr = p_map[key], r_map[key]
+        py = parse_binary_label(pr.get(pred_y_col, ""))
+        ry = parse_binary_label(rr.get(ref_label_col, ""))
+        if py != ry:
+            raise ValueError(f"CROSS_TABLE_LABEL_MISMATCH: {id_col}={key} pred={py} ref={ry}")
+        if eff_ref_group and pred_group_col:
+            pg = str(pr.get(pred_group_col, "")).strip()
+            rg = str(rr.get(eff_ref_group, "")).strip()
+            if pg != rg:
+                raise ValueError(f"CROSS_TABLE_GROUP_MISMATCH: {id_col}={key} pred={pg} ref={rg}")
+        if ref_fold_col and pred_fold_col:
+            pf = str(pr.get(pred_fold_col, "")).strip()
+            rf = str(rr.get(ref_fold_col, "")).strip()
+            if pf != rf:
+                raise ValueError(f"CROSS_TABLE_FOLD_MISMATCH: {id_col}={key} pred={pf} ref={rf}")
+
+    return {
+        "verified": True,
+        "reference_file": str(ref_path),
+        "matched_rows": len(p_map),
+        "checked_group": bool(eff_ref_group and pred_group_col),
+        "checked_fold": bool(ref_fold_col and pred_fold_col),
+    }
+
+
 def cmd_permutation(args: argparse.Namespace) -> int:
     input_path = pathlib.Path(args.input_file).resolve()
     if not input_path.is_file():
@@ -218,6 +312,30 @@ def cmd_permutation(args: argparse.Namespace) -> int:
 
     if any(math.isnan(s) or math.isinf(s) for s in scores):
         print(json.dumps({"status": "FAIL", "error": "Encountered NaN or Inf score value."}), file=sys.stderr)
+        return 1
+
+    cross_table_info: dict[str, Any] | None = None
+    if args.reference_file:
+        try:
+            cross_table_info = verify_cross_table_alignment(
+                rows,
+                cols,
+                reference_file=args.reference_file,
+                id_col=args.id_col,
+                pred_y_col=args.y_col,
+                ref_label_col=args.ref_label_col,
+                pred_group_col=args.group_col,
+                ref_group_col=args.ref_group_col,
+                pred_fold_col=args.pred_fold_col,
+                ref_fold_col=args.ref_fold_col,
+                scores=scores,
+                prob_bounds=bool(args.prob_bounds),
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(json.dumps({"status": "FAIL", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 1
+    elif args.prob_bounds and any(s < 0.0 or s > 1.0 for s in scores):
+        print(json.dumps({"status": "FAIL", "error": "Score outside [0.0, 1.0] with --prob-bounds."}), file=sys.stderr)
         return 1
 
     groups: list[str] | None = None
@@ -326,6 +444,8 @@ def cmd_permutation(args: argparse.Namespace) -> int:
             "permutation_test_score for pipeline claims and check fold sign flips on inverse results)."
         ),
     }
+    if cross_table_info is not None:
+        out["cross_table"] = cross_table_info
     print(json.dumps(out, ensure_ascii=False))
     return 0
 
@@ -489,6 +609,13 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--seed", type=int, default=42)
     pp.add_argument("--perm-mode", choices=("row", "group"), default="row")
     pp.add_argument("--alpha", type=float, default=0.05)
+    pp.add_argument("--reference-file", default="", help="Optional reference split/feature table to enforce strict 1:1 ID/label/group/fold alignment.")
+    pp.add_argument("--id-col", default="", help="Primary key column used with --reference-file.")
+    pp.add_argument("--ref-label-col", default="label", help="Label column name in --reference-file.")
+    pp.add_argument("--ref-group-col", default="", help="Group column name in --reference-file (defaults to --group-col if present).")
+    pp.add_argument("--pred-fold-col", default="", help="Fold column name in predictions table for cross-table check.")
+    pp.add_argument("--ref-fold-col", default="", help="Fold column name in --reference-file for cross-table check.")
+    pp.add_argument("--prob-bounds", action="store_true", help="Enforce 0.0 <= score <= 1.0 bounds.")
 
     pn = sub.add_parser("null-check", help="Validate Label-Shuffle AUROC runs with a two-sided band around 0.5.")
     pn.add_argument("--scores", type=float, nargs="+", default=[])

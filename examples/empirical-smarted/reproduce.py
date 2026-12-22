@@ -202,24 +202,116 @@ def oof_logreg(
     return scores
 
 
-def load_data() -> list[dict[str, Any]]:
-    with (HERE / "smarted_windows.csv").open("r", encoding="utf-8", newline="") as f:
-        win_rows = list(csv.DictReader(f))
-    with (HERE / "cv_folds.csv").open("r", encoding="utf-8", newline="") as f:
-        fold_map = {r["window_id"]: int(r["fold"]) for r in csv.DictReader(f)}
+def _index_csv_unique(path: pathlib.Path, key_col: str) -> dict[str, dict[str, str]]:
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        raise ValueError(f"Empty CSV table: {path.name}")
+    out: dict[str, dict[str, str]] = {}
+    for idx, r in enumerate(rows, start=1):
+        k = str(r.get(key_col, "")).strip()
+        if not k:
+            raise ValueError(f"Empty '{key_col}' in {path.name} row {idx}")
+        if k in out:
+            raise ValueError(f"Duplicate '{key_col}={k}' in {path.name}")
+        out[k] = r
+    return out
 
+
+def verify_three_tables() -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+    win_map = _index_csv_unique(HERE / "smarted_windows.csv", "window_id")
+    fold_map = _index_csv_unique(HERE / "cv_folds.csv", "window_id")
+    pred_map = _index_csv_unique(HERE / "oof_preds_primary.csv", "window_id")
+    if set(win_map) != set(fold_map) or set(win_map) != set(pred_map):
+        raise ValueError("CROSS_TABLE_ID_MISMATCH across smarted_windows.csv, cv_folds.csv, oof_preds_primary.csv")
+    for wid in sorted(win_map):
+        wr, fr, pr = win_map[wid], fold_map[wid], pred_map[wid]
+        if not (wr["subject_id"] == fr["subject_id"] == pr["subject_id"]):
+            raise ValueError(f"CROSS_TABLE_SUBJECT_MISMATCH at {wid}")
+        if not (wr["cohort"] == fr["cohort"] == pr["cohort"]):
+            raise ValueError(f"CROSS_TABLE_COHORT_MISMATCH at {wid}")
+        if not (int(wr["label"]) == int(fr["label"]) == int(pr["y_true"])):
+            raise ValueError(f"CROSS_TABLE_LABEL_MISMATCH at {wid}")
+        if int(fr["fold"]) != int(pr["fold"]):
+            raise ValueError(f"CROSS_TABLE_FOLD_MISMATCH at {wid}")
+        score = float(pr["y_score"])
+        if not math.isfinite(score) or score < 0.0 or score > 1.0:
+            raise ValueError(f"INVALID_OOF_PROBABILITY at {wid}: {score}")
+    return win_map, fold_map, pred_map
+
+
+def compute_adjacent_rr_rmssd(raw_dir: pathlib.Path, rows: list[dict[str, Any]]) -> tuple[list[float], int, int]:
+    """Recompute window RMSSD using strictly contiguous valid RR samples (no cross-gap diffs)."""
+    import datetime as dt
+    import re
+
+    ts_re = re.compile(r"(\d{4}-\d{2}-\d{2})[ ,](\d{2}:\d{2}:\d{2})")
+
+    def _parse(fp: pathlib.Path) -> list[tuple[float, float]]:
+        out: list[tuple[float, float]] = []
+        for raw in fp.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            line = raw.strip()
+            m = ts_re.search(line)
+            if not m:
+                continue
+            ts = dt.datetime.strptime(f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=dt.timezone.utc
+            ).timestamp()
+            prefix = line[: m.start()].strip().rstrip(",").strip()
+            toks = [t for t in re.split(r"[,\s]+", prefix) if t]
+            if not toks:
+                continue
+            try:
+                val = float(toks[0])
+            except ValueError:
+                continue
+            if math.isfinite(val):
+                out.append((ts, val))
+        return out
+
+    cache: dict[pathlib.Path, dict[int, list[float]]] = {}
+    affected = 0
+    cross_gaps = 0
+    corrected: list[float] = []
+    for r in rows:
+        cohort, sub = r["subject_id"].split("_", 1)
+        trial_dir = (raw_dir / cohort / sub / r["trial"]).resolve()
+        if not trial_dir.is_relative_to(raw_dir.resolve()):
+            raise ValueError(f"Trial path escapes raw_dir: {trial_dir}")
+        if trial_dir not in cache:
+            gsr_pts = _parse(trial_dir / "gsr.txt")
+            t0 = min(t for t, _ in gsr_pts)
+            blocks: dict[int, list[float]] = collections.defaultdict(list)
+            for t, v in _parse(trial_dir / "rr.txt"):
+                blocks[int((t - t0) // 60.0)].append(v)
+            cache[trial_dir] = blocks
+        rr_seq = cache[trial_dir][int(r["window_idx"])]
+        valid_idx = [j for j, v in enumerate(rr_seq) if 0.3 <= v <= 2.0]
+        all_pairs = list(zip(valid_idx, valid_idx[1:]))
+        adj_pairs = [(a, b) for a, b in all_pairs if b == a + 1]
+        if not adj_pairs:
+            raise ValueError(f"No adjacent valid RR pair in {r['window_id']}")
+        rmssd_adj = math.sqrt(sum((rr_seq[a] - rr_seq[b]) ** 2 for a, b in adj_pairs) / len(adj_pairs))
+        if len(adj_pairs) != len(all_pairs):
+            affected += 1
+            cross_gaps += len(all_pairs) - len(adj_pairs)
+        corrected.append(round(rmssd_adj, 6))
+    return corrected, affected, cross_gaps
+
+
+def load_data() -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
+    win_map, fold_map, pred_map = verify_three_tables()
     rows: list[dict[str, Any]] = []
-    for r in win_rows:
-        wid = r["window_id"]
-        if wid not in fold_map:
-            raise ValueError(f"Window missing from cv_folds.csv: {wid}")
+    for wid in sorted(win_map):
+        r = win_map[wid]
         row: dict[str, Any] = {
             "window_id": wid,
             "subject_id": r["subject_id"],
             "cohort": r["cohort"],
             "trial": r["trial"],
+            "window_idx": int(r["window_idx"]),
             "label": int(r["label"]),
-            "fold": fold_map[wid],
+            "fold": int(fold_map[wid]["fold"]),
         }
         for col in (
             "gsr_mean", "prev_rest_gsr_mean", "hr_mean", "prev_rest_hr_mean", "hr_std",
@@ -229,16 +321,17 @@ def load_data() -> list[dict[str, Any]]:
         ):
             row[col] = float(r[col])
         rows.append(row)
-    return rows
+    return rows, pred_map
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Reproduce SMARTED key results using Python stdlib only.")
     parser.add_argument("--n-refits", type=int, default=200, help="Number of trial-block label-swap refits (default 200; use 1999 for full run).")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--raw-dir", default="", help="Optional path to SMARTED/Dataset/Smartwatch for contiguous valid RR sensitivity check.")
     args = parser.parse_args(argv)
 
-    rows = load_data()
+    rows, pred_map = load_data()
     if len(rows) != 501:
         raise AssertionError(f"Expected 501 windows, got {len(rows)}")
     y = [r["label"] for r in rows]
@@ -278,10 +371,8 @@ def main(argv: list[str] | None = None) -> int:
     f_rest = [r["fold"] for r in rest_rows]
     scores_rest_motion = oof_logreg(X_rest_motion, y_rest, f_rest, c_val=1.0, balanced=True)
 
-    # Compare reproduced primary OOF probabilities against archived CSV
-    with (HERE / "oof_preds_primary.csv").open("r", encoding="utf-8", newline="") as f:
-        arch = {r["window_id"]: float(r["y_score"]) for r in csv.DictReader(f)}
-    max_oof_diff = max(abs(s - arch[r["window_id"]]) for r, s in zip(rows, scores_primary))
+    # Compare reproduced primary OOF probabilities against verified archived CSV
+    max_oof_diff = max(abs(s - float(pred_map[r["window_id"]]["y_score"])) for r, s in zip(rows, scores_primary))
     if max_oof_diff > 1e-4:
         raise AssertionError(f"Reproduced primary OOF deviates from archive: max_abs_diff={max_oof_diff}")
 
@@ -335,9 +426,15 @@ def main(argv: list[str] | None = None) -> int:
         [
             sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "eval_controls.py"),
             "permutation", str(HERE / "oof_preds_primary.csv"),
+            "--reference-file", str(HERE / "cv_folds.csv"),
+            "--id-col", "window_id",
+            "--ref-label-col", "label",
+            "--ref-fold-col", "fold",
+            "--pred-fold-col", "fold",
             "--group-col", "subject_id",
             "--block-col", "y_true",
             "--perm-mode", "group",
+            "--prob-bounds",
             "--n-perms", "200",
             "--seed", str(args.seed),
         ],
@@ -346,6 +443,23 @@ def main(argv: list[str] | None = None) -> int:
     if r_perm.returncode != 0:
         raise RuntimeError(f"eval_controls failed: {r_perm.stderr}")
     perm_json = json.loads(r_perm.stdout)
+    if perm_json.get("status") != "NOT_SIGNIFICANT":
+        raise AssertionError(f"Expected SMARTED fixed-pred status NOT_SIGNIFICANT, got {perm_json.get('status')}")
+
+    adj_rr_summary: dict[str, Any] | None = None
+    if args.raw_dir:
+        raw_p = pathlib.Path(args.raw_dir).resolve()
+        if not raw_p.is_dir():
+            raise ValueError(f"SMARTED --raw-dir not found: {raw_p}")
+        adj_rmssd, affected_w, cross_gaps = compute_adjacent_rr_rmssd(raw_p, rows)
+        X_adj = [row[:5] + [rm] for row, rm in zip(X_primary, adj_rmssd)]
+        s_adj = oof_logreg(X_adj, y, folds, c_val=1.0, balanced=True)
+        adj_rr_summary = {
+            "affected_windows": affected_w,
+            "cross_gap_pairs": cross_gaps,
+            "oof_auroc": round(compute_auroc(y, s_adj), 6),
+            "macro_f1": round(compute_macro_f1(y, s_adj), 6),
+        }
 
     for vname in ("audit_verdict_r1.json", "audit_verdict_r2.json"):
         rv = subprocess.run(
@@ -376,7 +490,10 @@ def main(argv: list[str] | None = None) -> int:
         },
         "verdicts_valid": True,
         "split_seal_valid": True,
+        "three_table_aligned": True,
     }
+    if adj_rr_summary is not None:
+        summary["adjacent_rr_sensitivity"] = adj_rr_summary
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 

@@ -147,6 +147,12 @@ def resolve_work_dir(args: argparse.Namespace, lab_root: pathlib.Path, is_resume
             sys.exit(1)
         work_dir = pathlib.Path(args.work_dir)
         work_dir.mkdir(parents=True, exist_ok=True)
+        for cf in args.crystal_files or []:
+            p = pathlib.Path(cf)
+            if not p.is_file():
+                print(f"Crystal file not found or not a regular file: {cf}", file=sys.stderr)
+                sys.exit(1)
+            shutil.copy2(p.resolve(), work_dir / p.name)
         return work_dir.resolve()
 
     if args.role == "auditor":
@@ -353,10 +359,9 @@ def main(argv: list[str] | None = None, *, default_backend: str | None = None) -
             sandbox_label = "custom-cmd"
         else:
             sandbox_label = "http-api"
-            target_files = (
-                ([pathlib.Path(cf).resolve() for cf in (args.crystal_files or [])] if not is_resume else [])
-                + [pathlib.Path(cf).resolve() for cf in (args.context_files or [])]
-            )
+            target_files = [pathlib.Path(cf).resolve() for cf in (args.crystal_files or [])] + [
+                pathlib.Path(cf).resolve() for cf in (args.context_files or [])
+            ]
             inline_block, inlined_files_meta = _backends.prepare_openai_compat_inline_context(
                 target_files,
                 inline_approved=bool(args.inline_files),
