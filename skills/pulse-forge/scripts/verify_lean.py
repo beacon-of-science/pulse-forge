@@ -528,6 +528,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional frozen signature contract (.json or .lean) checked by the Lean kernel.",
     )
     p.add_argument(
+        "--require-full-signature-coverage",
+        action="store_true",
+        help="Fail if any theorem requested via --theorems is not covered by --expected-signatures.",
+    )
+    p.add_argument(
         "--allowed-axioms",
         nargs="*",
         default=list(DEFAULT_ALLOWED_AXIOMS),
@@ -732,6 +737,37 @@ def main(argv: list[str] | None = None) -> int:
                 forbidden_axioms.append({"theorem": thm, "disallowed": bad, "all_axioms": theorem_axioms[thm]})
                 errors.append(f"FORBIDDEN_AXIOM: '{thm}' uses disallowed axiom(s): {bad}")
 
+    signature_covered_theorems: list[str] = []
+    uncovered_signatures: list[str] = list(args.theorems)
+    lean_warnings: list[str] = []
+    if sig_kind == "json":
+        contract_names = set(sig_data.get("theorems", {}).keys())
+        if args.theorems:
+            signature_covered_theorems = [t for t in args.theorems if t in contract_names]
+            uncovered_signatures = [t for t in args.theorems if t not in contract_names]
+        else:
+            signature_covered_theorems = list(sig_data.get("theorems", {}).keys())
+            uncovered_signatures = []
+    elif sig_kind == "lean":
+        tokens = sig_data.get("ident_tokens", set())
+        if args.theorems:
+            signature_covered_theorems = [
+                t for t in args.theorems if t in tokens or t.rsplit(".", 1)[-1] in tokens
+            ]
+            uncovered_signatures = [t for t in args.theorems if t not in signature_covered_theorems]
+        else:
+            signature_covered_theorems = []
+            uncovered_signatures = []
+
+    if args.expected_signatures and uncovered_signatures:
+        lean_warnings.append(f"SIGNATURES_PARTIALLY_COVERED: {uncovered_signatures}")
+        if args.require_full_signature_coverage:
+            errors.append(
+                f"SIGNATURE_COVERAGE_INCOMPLETE: uncovered theorem(s): {uncovered_signatures}"
+            )
+
+    axioms_checked_theorems = [t for t in check_theorems if t in theorem_axioms]
+
     ok = (
         (len(violations) == 0)
         and (len(errors) == 0)
@@ -754,12 +790,16 @@ def main(argv: list[str] | None = None) -> int:
         "signature_mismatches": signature_mismatches,
         "signature_contract": signature_contract_path,
         "signature_contract_sha256": signature_contract_sha256,
+        "axioms_checked_theorems": axioms_checked_theorems,
+        "signature_covered_theorems": signature_covered_theorems,
+        "uncovered_signatures": uncovered_signatures,
         "target_file_hashes": target_file_hashes,
         "allowed_axioms": sorted(allowed_set),
         "static_violations": violations,
         "theorem_axioms": theorem_axioms,
         "forbidden_axioms": forbidden_axioms,
         "unchecked_theorems": unchecked_theorems,
+        "warnings": lean_warnings,
         "errors": errors,
     }
 

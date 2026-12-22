@@ -793,6 +793,275 @@ class PulseForgeV22Tests(unittest.TestCase):
         )
         self.assertIn("NO_VALID_WITHIN_FOLD_AUROC", d_sc["warnings"])
 
+    # --- 9. v2.2.2 hardened claim bindings, multi-reviewer scope, declared Lean reports, and exact perm bounds ---
+    def test_v222_bindings_scope_lean_and_exact_modes(self) -> None:
+        lab = self.tmp / "v222_lab"
+        oracle = lab / "oracle"
+        oracle.mkdir(parents=True)
+        (oracle / "prompt.txt").write_text("paired benchmark\n", encoding="utf-8")
+        seal_m = lab / "manifests" / "oracle.json"
+        self.assertEqual(self._run_py(SEAL_ORACLE_SCRIPT, "seal", oracle, "--out", seal_m).returncode, 0)
+        rh = json.loads(seal_m.read_text(encoding="utf-8"))["root_hash"]
+
+        metrics_f = lab / "metrics.json"
+        v_a = lab / "audit_verdict_A.json"
+        v_b = lab / "audit_verdict_B.json"
+        base = {
+            "schema": "pulse-forge.audit-verdict.v1",
+            "tag": "A",
+            "track": "empirical",
+            "round": 2,
+            "created_at_utc": "2026-12-22T03:00:00Z",
+            "light": "GREEN",
+            "evidence_level": "L2",
+            "summary": "Dataset only",
+            "seal_verified": True,
+            "blocking_issues": [],
+            "next_actions": [],
+            "verified_claims": ["Candidate AUROC = 0.80"],
+            "manifest_root_hashes": {"oracle.json": rh},
+            "evidence_files": ["metrics.json"],
+        }
+
+        def _close(*extra: str) -> subprocess.CompletedProcess[str]:
+            return self._run_py(AUDIT_VERDICT_SCRIPT, "close", lab, "--strict", *extra)
+
+        def _claim(payload: object, claim: str, bindings: list[dict[str, object]] | None = None, raw: str | None = None) -> subprocess.CompletedProcess[str]:
+            if raw is None:
+                metrics_f.write_text(json.dumps(payload), encoding="utf-8")
+            else:
+                metrics_f.write_text(raw, encoding="utf-8")
+            doc = dict(base, verified_claims=[claim])
+            if bindings is not None:
+                doc["claim_bindings"] = bindings
+            v_a.write_text(json.dumps(doc), encoding="utf-8")
+            return _close()
+
+        # C02: other model same value cannot validate candidate
+        r_c02 = _claim({"baseline": {"auroc": 0.8}, "candidate": {"auroc": 0.51}}, "Candidate AUROC = 0.80")
+        self.assertEqual(r_c02.returncode, 1)
+        self.assertEqual(json.loads(r_c02.stderr)["closure_decision"], "STALE")
+
+        # C03: swapped metric values caught
+        r_c03 = _claim({"auroc": 0.65, "accuracy": 0.8}, "AUROC = 0.80, accuracy = 0.65")
+        self.assertEqual(r_c03.returncode, 1)
+        self.assertEqual(json.loads(r_c03.stderr)["closure_decision"], "STALE")
+
+        # C05: missing field, empty object, truncated JSON -> INCOMPLETE
+        for pl, raw in (({"macro_f1": 0.8}, None), ({}, None), (None, '{"auroc":')):
+            r_c05 = _claim(pl, "Candidate AUROC = 0.80", raw=raw)
+            self.assertEqual(r_c05.returncode, 1)
+            self.assertEqual(json.loads(r_c05.stderr)["closure_decision"], "INCOMPLETE")
+
+        # C06: percent & scientific notation pass with complete binding
+        r_pct = _claim(
+            {"accuracy": 0.8},
+            "Accuracy = 80%",
+            [{"file": "metrics.json", "field": "accuracy", "expected": 0.8}],
+        )
+        self.assertEqual(r_pct.returncode, 0, r_pct.stderr)
+        r_sci = _claim(
+            {"perm_p": 0.00068163},
+            "perm_p = 6.8163e-4",
+            [{"file": "metrics.json", "field": "perm_p", "expected": 0.00068163}],
+        )
+        self.assertEqual(r_sci.returncode, 0, r_sci.stderr)
+
+        # C07: explicit path binding prevents false positives from unrelated same-named leaves
+        r_mean = _claim(
+            {"one_run": {"auroc": 0.677515}, "nested": {"mean": 0.644142}},
+            "Nested mean AUROC 0.6441",
+            [{"file": "metrics.json", "field": "nested.mean", "expected": 0.644142}],
+        )
+        self.assertEqual(r_mean.returncode, 0, r_mean.stderr)
+        r_coll = _claim(
+            {"seed42": {"nested": 0.677515}, "observed_pooled": {"nested": {"mean": 0.644142}}},
+            "observed_pooled.nested.mean = 0.644142",
+            [{"file": "metrics.json", "field": "observed_pooled.nested.mean", "expected": 0.644142}],
+        )
+        self.assertEqual(r_coll.returncode, 0, r_coll.stderr)
+
+        # C08: partial binding and non-numeric tol fail schema cleanly
+        r_part = _claim({"auroc": 0.51}, "Candidate score", [{"file": "metrics.json", "field": "auroc"}])
+        self.assertEqual(r_part.returncode, 1)
+        self.assertEqual(json.loads(r_part.stderr)["closure_decision"], "INVALID_VERDICT")
+        r_tol = _claim(
+            {"auroc": 0.51},
+            "Candidate score",
+            [{"file": "metrics.json", "field": "auroc", "expected": 0.8, "tol": "0.2%"}],
+        )
+        self.assertEqual(r_tol.returncode, 1)
+        self.assertEqual(json.loads(r_tol.stderr)["closure_decision"], "INVALID_VERDICT")
+
+        # R02: filtered --tag A must still reflect same-round RED under tag B
+        metrics_f.write_text(json.dumps({"auroc": 0.8}), encoding="utf-8")
+        v_a.write_text(json.dumps(base), encoding="utf-8")
+        issue = {
+            "id": "D1", "severity": "P0", "title": "Wrong unit", "location": "metrics.json",
+            "repro_cmd": "check", "evidence": "counterexample", "status": "OPEN",
+        }
+        v_b.write_text(json.dumps(dict(base, tag="B", light="RED", blocking_issues=[issue], verified_claims=[])), encoding="utf-8")
+        r_filt = _close("--tag", "A")
+        self.assertEqual(r_filt.returncode, 1)
+        d_filt = json.loads(r_filt.stderr)
+        self.assertEqual(d_filt["closure_scope"], "filtered")
+        self.assertEqual(d_filt["filtered_closure_decision"], "READY_TO_CLOSE")
+        self.assertEqual(d_filt["global_closure_decision"], "VETOED")
+        self.assertFalse(d_filt["release_ready"])
+
+        # R03: two GREEN reviewers choose lowest evidence_level regardless of tag ordering
+        scopes = []
+        for tag_a, tag_b in (("A", "Z"), ("Z", "A")):
+            v_a.write_text(json.dumps(dict(base, tag=tag_a, evidence_level="L2", summary="Dataset only")), encoding="utf-8")
+            v_b.write_text(json.dumps(dict(base, tag=tag_b, evidence_level="L5", summary="All sites", verified_claims=["Replication"])), encoding="utf-8")
+            r_r3 = _close()
+            self.assertEqual(r_r3.returncode, 0, r_r3.stderr)
+            d_r3 = json.loads(r_r3.stdout)
+            self.assertTrue(d_r3["evidence_level_conflict"])
+            scopes.append((d_r3["closure_decision"], d_r3["evidence_level"], d_r3["allowed_scope"]))
+        self.assertEqual(scopes[0], scopes[1])
+        self.assertEqual(scopes[0], ("READY_TO_CLOSE", "L2", "Dataset only"))
+        v_b.unlink()
+
+        # L02-L05 synthetic Lean reports: declared vs unrelated vs legacy-no-hash vs partial signatures
+        import hashlib as _hl
+        model_f = lab / "Model.lean"
+        model_f.write_text("theorem first : True := by trivial\ntheorem second : True := by trivial\n", encoding="utf-8")
+        model_sha = _hl.sha256(model_f.read_bytes()).hexdigest()
+        other_f = lab / "Other.lean"
+        other_f.write_text("theorem other : True := by trivial\n", encoding="utf-8")
+        other_sha = _hl.sha256(other_f.read_bytes()).hexdigest()
+        contract_f = lab / "goal.json"
+        contract_f.write_text(json.dumps({"theorems": {"first": "True", "second": "True"}}), encoding="utf-8")
+        contract_sha = _hl.sha256(contract_f.read_bytes()).hexdigest()
+
+        def _write_lean_rep(name: str, target: pathlib.Path, t_hashes: dict[str, str] | None, status: str = "PASS", uncovered: list[str] | None = None) -> str:
+            rep = {
+                "schema": "pulse-forge.lean-verify.v1",
+                "target": str(target),
+                "status": status,
+                "compiler_checked": True,
+                "signature_checked": True,
+                "signature_contract": str(contract_f),
+                "signature_contract_sha256": contract_sha,
+                "uncovered_signatures": uncovered if uncovered is not None else [],
+            }
+            if t_hashes is not None:
+                rep["target_file_hashes"] = t_hashes
+            (lab / name).write_text(json.dumps(rep), encoding="utf-8")
+            return name
+
+        # Old history PASS report ignored when new declared report is fresh PASS
+        _write_lean_rep("lean_verify_old.json", model_f, {str(model_f): "0" * 64})
+        v2_name = _write_lean_rep("lean_verify_v2.json", model_f, {str(model_f): model_sha})
+        formal_v = dict(base, tag="FORMAL", track="formal", lean_verified=True, verified_claims=["Verified Lean proofs"], evidence_files=[v2_name])
+        v_a.write_text(json.dumps(formal_v), encoding="utf-8")
+        r_l2 = _close()
+        self.assertEqual(r_l2.returncode, 0, r_l2.stderr)
+
+        # Unrelated Other.lean PASS cannot substitute for undeclared Model.lean report
+        _write_lean_rep("lean_verify_other.json", other_f, {str(other_f): other_sha})
+        v_a.write_text(json.dumps(dict(formal_v, evidence_files=["metrics.json"])), encoding="utf-8")
+        r_l3 = _close()
+        self.assertEqual(r_l3.returncode, 1)
+        self.assertEqual(json.loads(r_l3.stderr)["closure_decision"], "INCOMPLETE")
+
+        # Legacy report lacking target_file_hashes is rejected as STALE
+        leg_name = _write_lean_rep("lean_verify_legacy.json", model_f, None)
+        v_a.write_text(json.dumps(dict(formal_v, evidence_files=[leg_name])), encoding="utf-8")
+        r_l4 = _close()
+        self.assertEqual(r_l4.returncode, 1)
+        self.assertEqual(json.loads(r_l4.stderr)["closure_decision"], "STALE")
+
+        # Uncovered signatures block strict formal closure as INCOMPLETE
+        part_name = _write_lean_rep("lean_verify_partial.json", model_f, {str(model_f): model_sha}, uncovered=["second"])
+        v_a.write_text(json.dumps(dict(formal_v, evidence_files=[part_name])), encoding="utf-8")
+        r_l5_close = _close()
+        self.assertEqual(r_l5_close.returncode, 1)
+        self.assertEqual(json.loads(r_l5_close.stderr)["closure_decision"], "INCOMPLETE")
+
+        # Undeclared failing report matching current hashes vetoes closure as STALE
+        _write_lean_rep("lean_verify_fail_now.json", model_f, {str(model_f): model_sha}, status="FAIL")
+        v_a.write_text(json.dumps(formal_v), encoding="utf-8")
+        r_curr_fail = _close()
+        self.assertEqual(r_curr_fail.returncode, 1)
+        self.assertEqual(json.loads(r_curr_fail.stderr)["closure_decision"], "STALE")
+
+        # verify_lean.py reports uncovered_signatures and enforces --require-full-signature-coverage
+        partial_sig = self.tmp / "partial.json"
+        partial_sig.write_text(json.dumps({"theorems": {"first": "True"}}), encoding="utf-8")
+        stub = self.tmp / "stub_v222.py"
+        stub.write_text(
+            "import pathlib, sys\n"
+            "txt = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')\n"
+            "for name in ('first', 'second'):\n"
+            "    if f'#print axioms {name}' in txt:\n"
+            "        print(f\"'{name}' does not depend on any axioms\")\n",
+            encoding="utf-8",
+        )
+        r_part_lean = self._run_py(
+            VERIFY_LEAN_SCRIPT, model_f, "--lean-bin", stub,
+            "--theorems", "first", "second", "--expected-signatures", partial_sig,
+        )
+        self.assertEqual(r_part_lean.returncode, 0, r_part_lean.stderr)
+        d_pl = json.loads(r_part_lean.stdout)
+        self.assertEqual(d_pl["signature_covered_theorems"], ["first"])
+        self.assertEqual(d_pl["uncovered_signatures"], ["second"])
+        self.assertEqual(d_pl["axioms_checked_theorems"], ["first", "second"])
+        self.assertTrue(any("SIGNATURES_PARTIALLY_COVERED" in w for w in d_pl["warnings"]))
+
+        r_req_full = self._run_py(
+            VERIFY_LEAN_SCRIPT, model_f, "--lean-bin", stub,
+            "--theorems", "first", "second", "--expected-signatures", partial_sig,
+            "--require-full-signature-coverage",
+        )
+        self.assertEqual(r_req_full.returncode, 1)
+        self.assertIn("SIGNATURE_COVERAGE_INCOMPLETE", str(json.loads(r_req_full.stderr)["errors"]))
+
+        # P02-P05 exact permutation safeguards
+        def _pairs(n: int) -> pathlib.Path:
+            pf = self.tmp / f"pairs_{n}.json"
+            pf.write_text(
+                json.dumps([{"g": i, "b": str(j), "y_true": j, "y_score": 0.2 if j == 0 else 0.8} for i in range(n) for j in (0, 1)]),
+                encoding="utf-8",
+            )
+            return pf
+
+        # P02: --p-mode exact exceeding --exact-limit fails explicitly with EXACT_UNAVAILABLE
+        r_p02 = self._run_py(EVAL_CONTROLS_SCRIPT, "permutation", _pairs(10), "--p-mode", "exact", "--n-perms", 200)
+        self.assertEqual(r_p02.returncode, 1)
+        self.assertEqual(json.loads(r_p02.stderr)["status"], "EXACT_UNAVAILABLE")
+
+        # P03: exact tiny p (2 / 2**52) keeps precision and stays strictly positive
+        r_p03 = self._run_py(EVAL_CONTROLS_SCRIPT, "permutation", _pairs(52), "--group-col", "g", "--block-col", "b", "--p-mode", "exact")
+        self.assertEqual(r_p03.returncode, 0, r_p03.stderr)
+        d_p03 = json.loads(r_p03.stdout)
+        self.assertGreater(d_p03["p_two_sided"], 0.0)
+        self.assertAlmostEqual(d_p03["p_two_sided"], 2.0 / (2 ** 52), delta=1e-25)
+        self.assertEqual(d_p03["p_two_sided_fraction"], f"1/{2 ** 51}")
+
+        # P04: explicit monte-carlo cannot report PASS when exact floor >= alpha
+        r_p04 = self._run_py(
+            EVAL_CONTROLS_SCRIPT, "permutation", _pairs(5), "--group-col", "g", "--block-col", "b",
+            "--p-mode", "monte-carlo", "--n-perms", 200, "--seed", 19,
+        )
+        self.assertEqual(r_p04.returncode, 0, r_p04.stderr)
+        d_p04 = json.loads(r_p04.stdout)
+        self.assertEqual(d_p04["status"], "NOT_SIGNIFICANT")
+        self.assertFalse(d_p04["significant"])
+        self.assertGreaterEqual(d_p04["p_two_sided"], 0.0625)
+
+        # P05: invalid alpha / exact-limit / threshold rejected cleanly
+        for bad_flags in (
+            ["--alpha", "1.2"],
+            ["--alpha", "0"],
+            ["--exact-limit", "0"],
+            ["--threshold", "nan"],
+        ):
+            r_bad = self._run_py(EVAL_CONTROLS_SCRIPT, "permutation", _pairs(3), *bad_flags)
+            self.assertEqual(r_bad.returncode, 1)
+            self.assertEqual(json.loads(r_bad.stderr)["status"], "FAIL")
+
 
 if __name__ == "__main__":
     unittest.main()
