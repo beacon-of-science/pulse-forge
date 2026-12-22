@@ -82,6 +82,38 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/audit_verdict.py" close "<LAB_ROOT>" --s
 python3 -B -X utf8 "<SKILL_DIR>/scripts/audit_verdict.py" build-fix-prompt --verdict "<AUDIT_DIR>/audit_verdict_R1.json" --oracle-manifest "<MANIFEST_OUT>/oracle_v2.json" --out "<LAB_ROOT>/fix_prompt_r2.md"
 ```
 
+### 严格结项的数值绑定
+
+在 `close --strict` 下，含数字的 `verified_claims` 会按词级配对校验到 `evidence_files` 中的 JSON 指标叶子；涉及同名指标（如基线与候选模型均有 `auroc`）、百分比、科学计数法或显式舍入容差时，建议同时填写 `evidence_sha256` 与 `claim_bindings`（`file`、`field`、`expected` 为必填，`tol` 必须是非负有限数字，`claim` 可选为 0 基下标或原文）。
+
+单指标绑定示例：
+
+```json
+{
+  "verified_claims": ["Accuracy = 80%", "perm_p = 6.8163e-4"],
+  "evidence_files": ["metrics.json"],
+  "evidence_sha256": {"metrics.json": "<sha256>"},
+  "claim_bindings": [
+    {"claim": 0, "file": "metrics.json", "field": "accuracy", "expected": 0.8, "tol": 0.005},
+    {"claim": 1, "file": "metrics.json", "field": "perm_p", "expected": 0.00068163, "tol": 1e-8}
+  ]
+}
+```
+
+同名指标路径绑定示例（区分 `baseline.auroc` 与 `candidate.auroc`）：
+
+```json
+{
+  "verified_claims": ["Candidate AUROC = 0.80"],
+  "evidence_files": ["metrics.json"],
+  "claim_bindings": [
+    {"claim": 0, "file": "metrics.json", "field": "candidate.auroc", "expected": 0.8, "tol": 0.005}
+  ]
+}
+```
+
+形式化轨迹（`track: "formal"` 且 `lean_verified: true`）请在 `evidence_files` 或 `lean_reports` 中显式列出本轮签发的 `lean_verify_*.json`；若只冻结了部分定理签名，报告会在 `uncovered_signatures` 中列明未覆盖项（也可向 `verify_lean.py` 传 `--require-full-signature-coverage` 直接阻断）。
+
 ## 4. 异构多后端调度（`invoke_research.py` / `dialectic_spark.py`）
 
 支持的后端：`codex`（默认）、`gemini`、`openai-compat`（DeepSeek / Qwen / Ollama / vLLM 等，密钥仅从环境变量读取且永不落盘）、`custom-cmd`（`shell=False`）。

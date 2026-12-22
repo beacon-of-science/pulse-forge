@@ -634,12 +634,34 @@ def verify_cross_table_alignment(
 
 
 def cmd_permutation(args: argparse.Namespace) -> int:
-    input_path = pathlib.Path(args.input_file).resolve()
-    if not input_path.is_file():
-        print(json.dumps({"status": "FAIL", "error": f"Input file not found: {input_path}"}), file=sys.stderr)
+    if not math.isfinite(args.alpha) or not (0.0 < args.alpha < 1.0):
+        print(
+            json.dumps({"command": "permutation", "status": "FAIL", "error": "INVALID_ALPHA: --alpha must be finite and strictly between 0 and 1."}),
+            file=sys.stderr,
+        )
+        return 1
+    if args.exact_limit < 1:
+        print(
+            json.dumps({"command": "permutation", "status": "FAIL", "error": "INVALID_EXACT_LIMIT: --exact-limit must be >= 1."}),
+            file=sys.stderr,
+        )
+        return 1
+    if not math.isfinite(args.threshold):
+        print(
+            json.dumps({"command": "permutation", "status": "FAIL", "error": "INVALID_THRESHOLD: --threshold must be finite."}),
+            file=sys.stderr,
+        )
         return 1
     if args.n_perms < 1:
-        print(json.dumps({"status": "FAIL", "error": "--n-perms must be >= 1"}), file=sys.stderr)
+        print(
+            json.dumps({"command": "permutation", "status": "FAIL", "error": "INVALID_N_PERMS: --n-perms must be >= 1."}),
+            file=sys.stderr,
+        )
+        return 1
+
+    input_path = pathlib.Path(args.input_file).resolve()
+    if not input_path.is_file():
+        print(json.dumps({"command": "permutation", "status": "FAIL", "error": f"Input file not found: {input_path}"}), file=sys.stderr)
         return 1
 
     try:
@@ -807,11 +829,31 @@ def cmd_permutation(args: argparse.Namespace) -> int:
             eff_perm_mode,
             exact_limit=args.exact_limit,
         )
+        if exact_res is None:
+            if args.p_mode == "exact":
+                err_exact = {
+                    "command": "permutation",
+                    "status": "EXACT_UNAVAILABLE",
+                    "error": (
+                        f"EXACT_LIMIT_EXCEEDED: exact fixed-score p-value could not be computed "
+                        f"within --exact-limit={args.exact_limit}."
+                    ),
+                    "theoretical_configurations": _concise_int(assignments),
+                    "exact_limit": args.exact_limit,
+                }
+                print(json.dumps(err_exact, ensure_ascii=False), file=sys.stderr)
+                return 1
+            warnings.append("EXACT_LIMIT_EXCEEDED_USED_MONTE_CARLO")
 
     sampled_p_two_sided: float | None = None
+    p_two_sided_fraction: str | None = None
+    monte_carlo_resolution = 1.0 / (args.n_perms + 1.0)
     if exact_res is not None and exact_res["method"] == "exact_enumerated":
         p_method = "exact_enumerated"
+        null_summary_method = "exact_enumerated"
         p_two_sided = exact_res["p_two_sided"]
+        p_frac = Fraction(exact_res["extreme"], exact_res["configs"])
+        p_two_sided_fraction = f"{p_frac.numerator}/{p_frac.denominator}" if p_frac.denominator.bit_length() <= 160 else None
         null_aurocs = exact_res["null_aurocs"]
         null_sorted = sorted(null_aurocs)
         null_mean, null_std = mean_std(null_aurocs)
@@ -843,19 +885,29 @@ def cmd_permutation(args: argparse.Namespace) -> int:
                 extreme_count += 1
 
         sampled_p_two_sided = (1.0 + extreme_count) / (args.n_perms + 1.0)
+        null_summary_method = "monte_carlo"
         null_sorted = sorted(null_aurocs)
         null_mean, null_std = mean_std(null_aurocs)
         unique_configs = len(seen_configs) if track_configs else None
         if exact_res is not None and exact_res["method"] == "exact_paired_dp":
             p_method = "exact_paired_dp"
             p_two_sided = exact_res["p_two_sided"]
+            p_frac = Fraction(exact_res["extreme"], exact_res["configs"])
+            p_two_sided_fraction = f"{p_frac.numerator}/{p_frac.denominator}" if p_frac.denominator.bit_length() <= 160 else None
             extreme_out = exact_res["extreme"]
         else:
             p_method = "monte_carlo"
             p_two_sided = sampled_p_two_sided
+            if not p_below_alpha_possible:
+                if exact_floor_float is not None and p_two_sided < exact_floor_float:
+                    p_two_sided = exact_floor_float
+                if sampled_p_two_sided < args.alpha:
+                    warnings.append("SAMPLED_P_CONFLICTS_WITH_EXACT_FLOOR")
+            if monte_carlo_resolution > args.alpha:
+                warnings.append("MONTE_CARLO_RESOLUTION_ABOVE_ALPHA")
             extreme_out = extreme_count
 
-    significant = bool(p_two_sided < args.alpha)
+    significant = bool(p_two_sided < args.alpha) and (p_below_alpha_possible if p_method == "monte_carlo" else True)
     direction = "positive" if obs_auroc > 0.5 else ("inverse" if obs_auroc < 0.5 else "neutral")
     if not significant:
         status = "NOT_SIGNIFICANT"
@@ -889,6 +941,7 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         "unchanged_perm_count": unchanged_count,
         "extreme_count": extreme_out if (isinstance(extreme_out, int) and extreme_out.bit_length() <= 160) else None,
         "n_perms": args.n_perms,
+        "monte_carlo_resolution": monte_carlo_resolution,
         "seed": args.seed,
         "alpha": args.alpha,
         "threshold": args.threshold,
@@ -896,8 +949,11 @@ def cmd_permutation(args: argparse.Namespace) -> int:
         "auroc_delta_from_chance": round(obs_auroc - 0.5, 6),
         "macro_f1": round(macro_f1, 6),
         "group_macro_f1": round(group_macro_f1, 6) if group_macro_f1 is not None else None,
-        "p_two_sided": round(p_two_sided, 12) if p_method != "monte_carlo" else round(p_two_sided, 6),
+        "p_two_sided": p_two_sided if p_method != "monte_carlo" else round(p_two_sided, 6),
+        "p_two_sided_fraction": p_two_sided_fraction,
         "sampled_p_two_sided": round(sampled_p_two_sided, 6) if sampled_p_two_sided is not None else None,
+        "null_summary_method": null_summary_method,
+        "null_summary_n": len(null_aurocs),
         "null_mean": round(null_mean, 6),
         "null_std": round(null_std, 6),
         "null_q025": round(quantile_linear(null_sorted, 0.025), 6),
@@ -917,6 +973,12 @@ def cmd_permutation(args: argparse.Namespace) -> int:
 
 def cmd_compare(args: argparse.Namespace) -> int:
     """Paired same-fold comparison between candidate and baseline prediction tables."""
+    if not math.isfinite(args.threshold):
+        print(
+            json.dumps({"command": "compare", "status": "FAIL", "error": "INVALID_THRESHOLD: --threshold must be finite."}),
+            file=sys.stderr,
+        )
+        return 1
     cand_path = pathlib.Path(args.candidate_file).resolve()
     base_path = pathlib.Path(args.baseline_file).resolve()
     for label, pth in (("candidate", cand_path), ("baseline", base_path)):

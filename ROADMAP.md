@@ -77,3 +77,10 @@
 - [x] **Lean 报告哈希绑定与契约加固（`verify_lean.py`）**：记录 `target_file_hashes` 与 `signature_contract_sha256` 拦截旧报告顶替新源码/新失败；拒绝纯注释 `.lean` 空契约；将 JSON 契约的 `imports` 正确合并到文件最顶部。
 - [x] **精确双侧固定分数置换（`eval_controls.py permutation`）**：小空间直接枚举、大规模两块配对自动走纯标准库折半动态规划（`exact_paired_dp`）；修复含固定层时的全局补集对称性判断，不再把极小正下界截成 `0.0`。
 - [x] **原生 `null` 拦截与增强 `compare`（`eval_controls.py`）**：JSON `null` 主键/折号在字符串转换前直接拒绝；`compare` 新增 `delta_fold_mean_auroc`、`delta_within_fold_pair_weighted_auroc`、`POOLED_VS_FOLD_CONFLICT`、`NO_VALID_WITHIN_FOLD_AUROC`、阈值记录得失与同折配对人员排序转移矩阵。
+
+## v2.2.2 — 词级数值绑定、多审稿保守聚合、Lean 声明式报告与精确置换边界加固（已完成）
+
+- [x] **词级数值配对与严格 `claim_bindings` 校验（`audit_verdict.py`）**：阻止跨模型同名指标借值、同句指标互换与空/截断 JSON 静默放行；支持百分比、科学计数法、显式路径消歧与容差类型校验；补充 `template` 与 `cli_reference.md` 绑定示例。
+- [x] **多审稿全局否决与最保守证据等级聚合（`audit_verdict.py`）**：`close --tag` 同步核查同轮全局裁决并标注 `closure_scope`，防止局部过滤绕过同轮 `RED` 否决；同轮多份绿灯按最低 `evidence_level` 聚合 `allowed_scope`，不再受 `tag` 字典序影响。
+- [x] **Lean 声明式报告核验与部分覆盖率透明化（`verify_lean.py` / `audit_verdict.py`）**：仅核验裁决声明的 `lean_reports` / `evidence_files` 报告（并检查未声明的同哈希当前失败报告）；拒绝缺失 `target_file_hashes` 的旧版报告顶替重验；输出 `axioms_checked_theorems`、`signature_covered_theorems` 与 `uncovered_signatures`（支持 `--require-full-signature-coverage`）。
+- [x] **精确置换硬边界与参数校验（`eval_controls.py permutation`）**：校验 `alpha`、`exact_limit`、`threshold`、`n_perms`；强制 `--p-mode exact` 超限时返回 `EXACT_UNAVAILABLE` 而不静默回退抽样；保留极小精确 `p_two_sided` 有效数字与分数字符串；禁止显式 Monte Carlo 越过已知精确下界报 `PASS`。

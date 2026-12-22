@@ -151,8 +151,61 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
 
     if "claim_bindings" in data and data["claim_bindings"] is not None:
         cb = data["claim_bindings"]
-        if not isinstance(cb, list) or not all(isinstance(item, dict) for item in cb):
+        if not isinstance(cb, list):
             errors.append("'claim_bindings' must be a list of objects when provided.")
+        else:
+            n_claims = len(verified_claims) if isinstance(verified_claims, list) else 0
+            for idx, item in enumerate(cb, start=1):
+                if not isinstance(item, dict):
+                    errors.append(f"claim_bindings[{idx}] must be an object.")
+                    continue
+                bf = item.get("file")
+                if not isinstance(bf, str) or not bf.strip():
+                    errors.append(f"claim_bindings[{idx}] requires non-empty string 'file'.")
+                field = item.get("field")
+                if not isinstance(field, str) or not field.strip():
+                    errors.append(f"claim_bindings[{idx}] requires non-empty string 'field'.")
+                if "expected" not in item:
+                    errors.append(f"claim_bindings[{idx}] missing required field 'expected'.")
+                else:
+                    exp = item["expected"]
+                    if isinstance(exp, bool) or isinstance(exp, str):
+                        pass
+                    elif isinstance(exp, (int, float)):
+                        if not math.isfinite(float(exp)):
+                            errors.append(f"claim_bindings[{idx}] 'expected' must be finite.")
+                    else:
+                        errors.append(
+                            f"claim_bindings[{idx}] 'expected' must be a finite number, string, or boolean."
+                        )
+                if "tol" in item and item["tol"] is not None:
+                    tol_val = item["tol"]
+                    if (
+                        isinstance(tol_val, bool)
+                        or not isinstance(tol_val, (int, float))
+                        or not math.isfinite(float(tol_val))
+                        or float(tol_val) < 0.0
+                    ):
+                        errors.append(
+                            f"claim_bindings[{idx}] 'tol' must be a finite non-negative number."
+                        )
+                if "claim" in item and item["claim"] is not None:
+                    cref = item["claim"]
+                    if isinstance(cref, bool):
+                        errors.append(f"claim_bindings[{idx}] 'claim' must be a non-negative integer index or non-empty string.")
+                    elif isinstance(cref, int):
+                        if cref < 0 or (isinstance(verified_claims, list) and cref >= n_claims):
+                            errors.append(f"claim_bindings[{idx}] 'claim' index {cref} out of range (0..{max(n_claims - 1, 0)}).")
+                    elif isinstance(cref, str):
+                        if not cref.strip():
+                            errors.append(f"claim_bindings[{idx}] 'claim' string must be non-empty.")
+                    else:
+                        errors.append(f"claim_bindings[{idx}] 'claim' must be an integer index or non-empty string.")
+
+    if "lean_reports" in data and data["lean_reports"] is not None:
+        lr_list = data["lean_reports"]
+        if not isinstance(lr_list, list) or not all(isinstance(x, str) for x in lr_list):
+            errors.append("'lean_reports' must be a list of strings when provided.")
 
     # Hard consistency invariants
     if light == "GREEN" and seal_verified is False:
@@ -242,8 +295,21 @@ def cmd_template(args: argparse.Namespace) -> int:
             }
         ],
         "verified_claims": [
-            "SHA-256 manifests matched with zero drift."
+            "Candidate AUROC = 0.80"
         ],
+        "evidence_files": [
+            "metrics.json"
+        ],
+        "evidence_sha256": {},
+        "claim_bindings": [
+            {
+                "file": "metrics.json",
+                "field": "candidate.auroc",
+                "expected": 0.8,
+                "tol": 0.005
+            }
+        ],
+        "lean_reports": [],
         "next_actions": [
             "Fix ISSUE-001 and re-run independent audit."
         ],
@@ -410,7 +476,11 @@ def _iter_files_safe(root: pathlib.Path) -> list[pathlib.Path]:
     return found
 
 
-_NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])([+-]?\d+(?:\.\d+)?)(?![A-Za-z0-9_])")
+_TOKEN_RE = re.compile(
+    r"(?P<word>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)|"
+    r"(?P<num>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?%?)"
+)
+_LEVEL_RANK = {lv: i for i, lv in enumerate(VALID_LEVELS)}
 
 
 def _sha256_file(path: pathlib.Path) -> str:
@@ -424,18 +494,35 @@ def _sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
-def _extract_numeric_leaves(obj: Any, out: dict[str, list[float]]) -> None:
+def _extract_leaf_entries(
+    obj: Any,
+    file_stem_lower: str,
+    out: list[tuple[str, tuple[str, ...], float]],
+    path: tuple[str, ...] = (),
+) -> None:
     if isinstance(obj, dict):
         for k, v in obj.items():
+            kl = str(k).strip().lower()
+            next_path = (*path, kl)
             if isinstance(v, bool):
                 continue
-            if isinstance(v, (int, float)) and math.isfinite(float(v)):
-                out.setdefault(str(k).strip().lower(), []).append(float(v))
+            if isinstance(v, (int, float)):
+                fv = float(v)
+                if math.isfinite(fv):
+                    out.append((file_stem_lower, next_path, fv))
             else:
-                _extract_numeric_leaves(v, out)
+                _extract_leaf_entries(v, file_stem_lower, out, next_path)
     elif isinstance(obj, list):
-        for item in obj:
-            _extract_numeric_leaves(item, out)
+        for idx, item in enumerate(obj):
+            next_path = (*path, str(idx))
+            if isinstance(item, bool):
+                continue
+            if isinstance(item, (int, float)):
+                fv = float(item)
+                if math.isfinite(fv):
+                    out.append((file_stem_lower, next_path, fv))
+            else:
+                _extract_leaf_entries(item, file_stem_lower, out, next_path)
 
 
 def _lookup_json_field(obj: Any, field_path: str) -> Any:
@@ -453,39 +540,138 @@ def _lookup_json_field(obj: Any, field_path: str) -> Any:
     return cur
 
 
+def _parse_numeric_token(raw: str) -> tuple[float, float] | None:
+    """Parse decimal, percent, or scientific number token and return (value, rounding_tol)."""
+    is_pct = raw.endswith("%")
+    core = raw[:-1] if is_pct else raw
+    m = re.match(r"^([+-]?)(\d+(?:\.\d*)?|\.\d+)(?:[eE]([+-]?\d+))?$", core)
+    if not m:
+        return None
+    mantissa = m.group(2)
+    exp = int(m.group(3)) if m.group(3) is not None else 0
+    decimals = len(mantissa.split(".", 1)[1]) if "." in mantissa else 0
+    try:
+        val = float(core)
+    except ValueError:
+        return None
+    if not math.isfinite(val):
+        return None
+    scale = 0.01 if is_pct else 1.0
+    val *= scale
+    tol = max(0.5 * (10.0 ** (-decimals)) * (10.0 ** exp) * scale, 1e-12)
+    return val, tol
+
+
+def _match_word_candidates(
+    word_l: str,
+    leaves: list[tuple[str, tuple[str, ...], float]],
+) -> list[tuple[str, tuple[str, ...], float]]:
+    exact = [
+        e for e in leaves
+        if ".".join(e[1]) == word_l or f"{e[0]}.{'.'.join(e[1])}" == word_l
+    ]
+    if exact:
+        return exact
+    return [e for e in leaves if e[1] and e[1][-1] == word_l]
+
+
 def _check_claim_numbers_against_json(
     claims: list[str],
-    json_leaves: dict[str, list[float]],
+    leaves: list[tuple[str, tuple[str, ...], float]],
+    covered_indices: set[int],
+    missing_reasons: list[str],
     stale_reasons: list[str],
+    warnings: list[str],
     verdict_name: str,
 ) -> None:
-    if not json_leaves:
-        return
-    for claim in claims:
-        claim_l = claim.lower()
-        nums: list[tuple[float, float]] = []
-        for m in _NUM_TOKEN_RE.finditer(claim):
-            raw = m.group(1)
-            decimals = len(raw.split(".", 1)[1]) if "." in raw else 0
-            tol = max(0.5 * (10.0 ** (-decimals)), 1e-6)
-            try:
-                nums.append((float(raw), tol))
-            except ValueError:
-                continue
-        if not nums:
+    for idx, claim in enumerate(claims):
+        if not claim.strip():
             continue
-        for key_l, live_vals in json_leaves.items():
-            if len(key_l) < 2 or not re.search(rf"(?<![A-Za-z0-9_]){re.escape(key_l)}(?![A-Za-z0-9_])", claim_l):
+        tokens = [(m.lastgroup, m.group(0)) for m in _TOKEN_RE.finditer(claim)]
+        num_tokens = [t for kind, t in tokens if kind == "num"]
+        if not num_tokens:
+            continue
+
+        covered = idx in covered_indices
+        word_set: set[str] = set()
+        for kind, tok in tokens:
+            if kind == "word":
+                tl = tok.lower()
+                word_set.add(tl)
+                for seg in tl.split("."):
+                    if seg:
+                        word_set.add(seg)
+
+        pending: tuple[str, list[tuple[str, tuple[str, ...], float]]] | None = None
+        pairs_checked = 0
+        pairs_matched = 0
+        unpaired_nums = 0
+        claim_mismatches: list[str] = []
+        claim_ambiguous: list[str] = []
+
+        for kind, tok in tokens:
+            if kind == "word":
+                wl = tok.lower()
+                cands = _match_word_candidates(wl, leaves)
+                if cands:
+                    pending = (wl, cands)
                 continue
-            # Require at least one numeric token in the claim to match a live value of the named key.
-            matched = any(
-                abs(num_val - live_v) <= tol + 1e-12
-                for num_val, tol in nums
-                for live_v in live_vals
+
+            parsed = _parse_numeric_token(tok)
+            if parsed is None:
+                continue
+            num_val, tol = parsed
+            if pending is None:
+                unpaired_nums += 1
+                continue
+
+            w_label, cands = pending
+            pending = None
+            pairs_checked += 1
+
+            # Disambiguate using non-leaf path segments or file stem present in claim words.
+            if len(cands) > 1:
+                narrowed = [
+                    e for e in cands
+                    if e[0] in word_set or any(seg in word_set for seg in e[1][:-1])
+                ]
+                if narrowed:
+                    cands = narrowed
+
+            if len(cands) == 1:
+                _, p_tup, live_v = cands[0]
+                if abs(num_val - live_v) <= tol + 1e-12:
+                    pairs_matched += 1
+                else:
+                    claim_mismatches.append(
+                        f"Claim metric mismatch in {verdict_name}: '{'.'.join(p_tup)}' live={live_v} vs claim '{tok}' ({claim[:120]})."
+                    )
+            else:
+                if all(abs(num_val - e[2]) <= tol + 1e-12 for e in cands):
+                    pairs_matched += 1
+                else:
+                    paths = [f"{e[0]}:{'.'.join(e[1])}={e[2]}" for e in cands[:5]]
+                    claim_ambiguous.append(
+                        f"AMBIGUOUS_CLAIM_SOURCE: '{w_label}' in {verdict_name} matches multiple values {paths} ({claim[:120]})."
+                    )
+
+        if covered:
+            if claim_mismatches or claim_ambiguous:
+                warnings.append(f"AUTO_TEXT_MISMATCH_UNDER_BINDING ({verdict_name}): {claim[:120]}")
+            continue
+
+        if claim_mismatches:
+            stale_reasons.extend(claim_mismatches)
+        if claim_ambiguous:
+            missing_reasons.extend(claim_ambiguous)
+        if pairs_checked == 0 and not claim_ambiguous:
+            missing_reasons.append(
+                f"UNVERIFIED_NUMERIC_CLAIM: numeric claim in {verdict_name} has no matched evidence metric ({claim[:120]})."
             )
-            if not matched:
-                stale_reasons.append(
-                    f"Claim metric mismatch in {verdict_name}: '{key_l}' live values={live_vals} do not match claim '{claim[:120]}'."
+        elif pairs_matched < pairs_checked or unpaired_nums > 0:
+            if not claim_mismatches and not claim_ambiguous:
+                warnings.append(
+                    f"PARTIALLY_VERIFIED_NUMERIC_CLAIM ({verdict_name}): {pairs_matched}/{pairs_checked} matched, {unpaired_nums} unpaired ({claim[:120]})."
                 )
 
 
@@ -493,98 +679,158 @@ def _check_lean_reports_freshness(
     all_files: list[pathlib.Path],
     lab_root: pathlib.Path,
     declared_evidence: list[str],
+    declared_lean_reports: list[str],
     missing_reasons: list[str],
     stale_reasons: list[str],
+    warnings: list[str],
 ) -> None:
-    seen_paths: set[pathlib.Path] = set()
-    lean_reports: list[tuple[pathlib.Path, dict[str, Any]]] = []
-    candidates = [fp for fp in all_files if fp.name.startswith("lean_verify") and fp.suffix == ".json"]
+    def _resolve(ref: str) -> pathlib.Path:
+        ep = pathlib.Path(ref)
+        return ep if ep.is_absolute() else (lab_root / ep)
+
+    declared_refs: list[tuple[str, pathlib.Path]] = []
+    seen_decl: set[pathlib.Path] = set()
+
     for ef in declared_evidence:
-        ep = pathlib.Path(ef)
-        if not ep.is_absolute():
-            ep = lab_root / ep
-        if ep.suffix == ".json" and ep.is_file():
-            candidates.append(ep)
-
-    for fp in candidates:
-        rp = fp.resolve()
-        if rp in seen_paths:
+        ep = _resolve(ef)
+        rp = ep.resolve()
+        if rp in seen_decl:
             continue
-        seen_paths.add(rp)
-        try:
-            ld = json.loads(rp.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(ld, dict) and ld.get("schema") == "pulse-forge.lean-verify.v1":
-            lean_reports.append((rp, ld))
+        if ep.suffix.lower() == ".json" and ep.is_file():
+            try:
+                jdoc = json.loads(ep.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(jdoc, dict) and jdoc.get("schema") == "pulse-forge.lean-verify.v1":
+                seen_decl.add(rp)
+                declared_refs.append((ef, rp))
 
-    if not lean_reports:
-        missing_reasons.append("No lean_verify*.json report found for formal GREEN verdict.")
+    for lr_ref in declared_lean_reports:
+        lr_s = lr_ref.strip()
+        if not lr_s:
+            continue
+        ep = _resolve(lr_s)
+        rp = ep.resolve()
+        if rp in seen_decl:
+            continue
+        seen_decl.add(rp)
+        declared_refs.append((lr_s, rp))
+
+    if not declared_refs:
+        missing_reasons.append(
+            "NO_DECLARED_LEAN_REPORT: formal GREEN verdict with lean_verified=true must declare Lean report(s) in evidence_files or lean_reports."
+        )
         return
 
-    # Track whether any report matches the current target/contract and fails.
-    fresh_pass_count = 0
-    current_fail_targets: set[str] = set()
-    for rp, lr in lean_reports:
-        t_str = str(lr.get("target", ""))
-        t_exists = bool(t_str and pathlib.Path(t_str).exists())
-        hashes = lr.get("target_file_hashes")
-        target_matches = t_exists
-        if target_matches and isinstance(hashes, dict) and hashes:
-            for h_path, expected_sha in hashes.items():
-                hp = pathlib.Path(h_path)
-                if not hp.is_file():
-                    target_matches = False
-                    break
-                try:
-                    if _sha256_file(hp) != expected_sha:
-                        target_matches = False
-                        break
-                except OSError:
-                    target_matches = False
-                    break
-
-        sig_path_str = lr.get("signature_contract")
-        sig_sha = lr.get("signature_contract_sha256")
-        sig_matches = True
-        if sig_path_str and sig_sha:
-            sp = pathlib.Path(str(sig_path_str))
-            if not sp.is_file():
-                sig_matches = False
-            else:
-                try:
-                    if _sha256_file(sp) != sig_sha:
-                        sig_matches = False
-                except OSError:
-                    sig_matches = False
-
-        status = lr.get("status")
-        if status != "PASS":
-            if target_matches and sig_matches:
-                current_fail_targets.add(t_str or rp.name)
-                stale_reasons.append(f"Current Lean verification failed: {rp.name} (target={t_str}).")
+    declared_fingerprints: list[tuple[str, dict[str, str], str | None]] = []
+    for ref_label, rp in declared_refs:
+        if not rp.is_file():
+            missing_reasons.append(f"LEAN_REPORT_MISSING: declared Lean report not found: {ref_label}")
+            continue
+        try:
+            lr = json.loads(rp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            stale_reasons.append(f"LEAN_REPORT_INVALID_JSON: {ref_label} ({exc})")
+            continue
+        if not isinstance(lr, dict) or lr.get("schema") != "pulse-forge.lean-verify.v1":
+            missing_reasons.append(f"LEAN_REPORT_INVALID_SCHEMA: {ref_label}")
             continue
 
+        t_str = str(lr.get("target", ""))
+        t_exists = bool(t_str and pathlib.Path(t_str).exists())
+        status = lr.get("status")
+        if status != "PASS":
+            stale_reasons.append(f"Lean verification failed: {rp.name} (target={t_str}).")
+            continue
         if lr.get("compiler_checked") is not True:
+            missing_reasons.append(f"LEAN_REPORT_NOT_COMPILER_CHECKED: {rp.name}")
             continue
         if not t_exists:
             stale_reasons.append(f"Lean verification target missing: {t_str}")
             continue
+
+        hashes = lr.get("target_file_hashes")
+        if not isinstance(hashes, dict) or not hashes:
+            stale_reasons.append(
+                f"LEAN_REPORT_LEGACY_NO_SOURCE_HASH: {rp.name} lacks target_file_hashes; re-run verify_lean.py."
+            )
+            continue
+        target_matches = True
+        for h_path, expected_sha in hashes.items():
+            hp = pathlib.Path(h_path)
+            if not hp.is_file():
+                target_matches = False
+                break
+            try:
+                if _sha256_file(hp) != expected_sha:
+                    target_matches = False
+                    break
+            except OSError:
+                target_matches = False
+                break
         if not target_matches:
             stale_reasons.append(f"Lean report {rp.name} is stale: target source file hash changed since verification.")
             continue
-        if not sig_matches:
-            stale_reasons.append(f"Lean report {rp.name} is stale: signature contract hash changed since verification.")
-            continue
-        fresh_pass_count += 1
 
-    if fresh_pass_count == 0 and not current_fail_targets and not stale_reasons:
-        stale_reasons.append("No fresh compiler-checked passing Lean report matches the current source files.")
-    elif current_fail_targets:
-        fresh_pass_count = 0
+        sig_path_str = lr.get("signature_contract")
+        sig_sha = lr.get("signature_contract_sha256")
+        if sig_path_str:
+            if not sig_sha:
+                stale_reasons.append(f"Lean report {rp.name} is stale: missing signature_contract_sha256.")
+                continue
+            sp = pathlib.Path(str(sig_path_str))
+            if not sp.is_file():
+                stale_reasons.append(f"Lean report {rp.name} is stale: signature contract missing ({sig_path_str}).")
+                continue
+            try:
+                if _sha256_file(sp) != sig_sha:
+                    stale_reasons.append(f"Lean report {rp.name} is stale: signature contract hash changed since verification.")
+                    continue
+            except OSError:
+                stale_reasons.append(f"Lean report {rp.name} is stale: cannot read signature contract ({sig_path_str}).")
+                continue
+
+        if lr.get("signature_checked") is True:
+            uncovered = lr.get("uncovered_signatures")
+            if isinstance(uncovered, list) and uncovered:
+                missing_reasons.append(
+                    f"LEAN_SIGNATURES_NOT_FROZEN: {rp.name} has uncovered theorem(s): {uncovered}"
+                )
+        else:
+            warnings.append(f"LEAN_NO_SIGNATURE_CONTRACT: {rp.name} did not run --expected-signatures.")
+
+        declared_fingerprints.append((t_str, hashes, sig_sha))
+
+    # Detect any undeclared failing report matching a declared target's exact current hashes/contract.
+    if declared_fingerprints:
+        for fp in all_files:
+            if fp.suffix.lower() != ".json":
+                continue
+            rp = fp.resolve()
+            if rp in seen_decl:
+                continue
+            try:
+                ld = json.loads(rp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(ld, dict) or ld.get("schema") != "pulse-forge.lean-verify.v1":
+                continue
+            if ld.get("status") == "PASS":
+                continue
+            ld_target = str(ld.get("target", ""))
+            ld_hashes = ld.get("target_file_hashes")
+            ld_sig = ld.get("signature_contract_sha256")
+            if not isinstance(ld_hashes, dict) or not ld_hashes:
+                continue
+            for decl_target, decl_hashes, decl_sig in declared_fingerprints:
+                if ld_target == decl_target and ld_hashes == decl_hashes and ld_sig == decl_sig:
+                    stale_reasons.append(
+                        f"CURRENT_LEAN_FAILURE: undeclared failing report {rp.name} matches current {ld_target}."
+                    )
+                    break
 
 
-def evaluate_lab_closure(
+def _evaluate_closure(
     lab_root: pathlib.Path,
     *,
     tag: str = "",
@@ -728,6 +974,7 @@ def evaluate_lab_closure(
 
     missing_reasons: list[str] = []
     stale_reasons: list[str] = []
+    closure_warnings: list[str] = []
     verified_manifests: list[str] = []
     live_root_hashes: dict[str, str] = {}
 
@@ -762,7 +1009,36 @@ def evaluate_lab_closure(
             except json.JSONDecodeError:
                 pass
 
-    primary_vp, primary_vdata, _, primary_vmeta = round_entries[0]
+    # Pick the most conservative (lowest numeric) evidence_level independent of tag ordering.
+    sorted_by_level = sorted(
+        round_entries,
+        key=lambda item: (
+            _LEVEL_RANK.get(item[3]["evidence_level"], 99),
+            item[3].get("tag", ""),
+            str(item[0]),
+        ),
+    )
+    primary_vp, primary_vdata, _, primary_vmeta = sorted_by_level[0]
+    min_level = primary_vmeta["evidence_level"]
+    distinct_levels = sorted({_LEVEL_RANK.get(item[3]["evidence_level"], 99) for item in round_entries})
+    evidence_level_conflict = len(distinct_levels) > 1
+    min_level_summaries = sorted(
+        {
+            str(item[1].get("summary", "")).strip()
+            for item in sorted_by_level
+            if item[3]["evidence_level"] == min_level and str(item[1].get("summary", "")).strip()
+        }
+    )
+    allowed_scope = " | ".join(min_level_summaries) if min_level_summaries else str(primary_vdata.get("summary", ""))
+    reviewer_scopes = [
+        {
+            "verdict": item[0].name,
+            "tag": item[3].get("tag", ""),
+            "evidence_level": item[3]["evidence_level"],
+            "summary": str(item[1].get("summary", "")),
+        }
+        for item in sorted_by_level
+    ]
 
     for vp, vdata, _, vmeta in round_entries:
         declared_hashes = vdata.get("manifest_root_hashes")
@@ -783,7 +1059,7 @@ def evaluate_lab_closure(
                 f"Strict closure requires non-empty 'evidence_files' referencing concrete run outputs ({vp.name})."
             )
 
-        json_leaves: dict[str, list[float]] = {}
+        json_leaf_entries: list[tuple[str, tuple[str, ...], float]] = []
         ev_hashes = vdata.get("evidence_sha256") if isinstance(vdata.get("evidence_sha256"), dict) else {}
         for ef in ev_items:
             ep = pathlib.Path(ef)
@@ -800,53 +1076,115 @@ def evaluate_lab_closure(
                         stale_reasons.append(f"Evidence file hash changed: {ef} ({vp.name})")
                 except OSError:
                     missing_reasons.append(f"Unable to read evidence file: {ef} ({vp.name})")
-            if ep.suffix.lower() == ".json" and not ep.name.startswith("lean_verify"):
+            if ep.suffix.lower() == ".json":
                 try:
                     jdoc = json.loads(ep.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
+                except (OSError, json.JSONDecodeError) as exc:
+                    missing_reasons.append(f"EVIDENCE_INVALID_JSON: {ef} ({vp.name}): {exc}")
                     continue
                 if isinstance(jdoc, dict) and str(jdoc.get("schema", "")).startswith("pulse-forge."):
                     continue
-                _extract_numeric_leaves(jdoc, json_leaves)
+                _extract_leaf_entries(jdoc, ep.stem.lower(), json_leaf_entries)
 
-        # Explicit claim bindings
+        # Evaluate explicit claim bindings before auto-matching claims
+        raw_claims = list(vdata.get("verified_claims", []))
+        covered_claim_indices: set[int] = set()
         claim_bindings = vdata.get("claim_bindings")
         if isinstance(claim_bindings, list):
             for bind in claim_bindings:
                 bf = str(bind.get("file", "")).strip()
                 field = str(bind.get("field", "")).strip()
-                if not bf or not field or "expected" not in bind:
-                    continue
                 bp = pathlib.Path(bf)
                 if not bp.is_absolute():
                     bp = resolved_root / bp
                 if not bp.is_file():
-                    missing_reasons.append(f"Missing claim binding file: {bf} ({vp.name})")
+                    missing_reasons.append(f"CLAIM_BINDING_FILE_MISSING: {bf} ({vp.name})")
                     continue
                 try:
                     bdoc = json.loads(bp.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    stale_reasons.append(f"Invalid JSON in claim binding file: {bf} ({vp.name})")
+                except (OSError, json.JSONDecodeError) as exc:
+                    missing_reasons.append(f"CLAIM_BINDING_INVALID_JSON: {bf} ({vp.name}): {exc}")
                     continue
                 live_val = _lookup_json_field(bdoc, field)
+                if live_val is None:
+                    missing_reasons.append(f"CLAIM_BINDING_FIELD_MISSING: {bf}:{field} ({vp.name})")
+                    continue
                 expected_val = bind["expected"]
+                binding_ok = False
                 if isinstance(expected_val, (int, float)) and not isinstance(expected_val, bool):
-                    tol = float(bind.get("tol", 1e-6))
-                    if not isinstance(live_val, (int, float)) or isinstance(live_val, bool) or abs(float(live_val) - float(expected_val)) > tol:
+                    tol = float(bind["tol"]) if bind.get("tol") is not None else 1e-6
+                    if (
+                        isinstance(live_val, (int, float))
+                        and not isinstance(live_val, bool)
+                        and math.isfinite(float(live_val))
+                        and abs(float(live_val) - float(expected_val)) <= tol
+                    ):
+                        binding_ok = True
+                    else:
                         stale_reasons.append(
-                            f"Claim binding mismatch in {bf}:{field} (expected={expected_val}, live={live_val})."
+                            f"CLAIM_BINDING_MISMATCH: {bf}:{field} (expected={expected_val}, live={live_val}, tol={tol})."
                         )
-                elif live_val != expected_val:
+                elif live_val == expected_val:
+                    binding_ok = True
+                else:
                     stale_reasons.append(
-                        f"Claim binding mismatch in {bf}:{field} (expected={expected_val}, live={live_val})."
+                        f"CLAIM_BINDING_MISMATCH: {bf}:{field} (expected={expected_val}, live={live_val})."
                     )
 
-        # Automatic claim-to-JSON numeric drift check
-        claims_list = [c for c in vdata.get("verified_claims", []) if isinstance(c, str) and c.strip()]
-        _check_claim_numbers_against_json(claims_list, json_leaves, stale_reasons, vp.name)
+                if not binding_ok:
+                    continue
 
-        if strict and vdata.get("track") == "formal" and vdata.get("lean_verified") is True:
-            _check_lean_reports_freshness(all_files, resolved_root, ev_items, missing_reasons, stale_reasons)
+                if "claim" in bind and bind["claim"] is not None:
+                    cref = bind["claim"]
+                    if isinstance(cref, int) and 0 <= cref < len(raw_claims):
+                        covered_claim_indices.add(cref)
+                    elif isinstance(cref, str):
+                        for ci, ct in enumerate(raw_claims):
+                            if isinstance(ct, str) and ct == cref:
+                                covered_claim_indices.add(ci)
+                else:
+                    field_l = field.lower()
+                    leaf_l = field_l.rsplit(".", 1)[-1]
+                    matched_any = False
+                    for ci, ct in enumerate(raw_claims):
+                        if not isinstance(ct, str):
+                            continue
+                        wset = {m.group(0).lower() for m in _TOKEN_RE.finditer(ct) if m.lastgroup == "word"}
+                        if field_l in wset or leaf_l in wset:
+                            covered_claim_indices.add(ci)
+                            matched_any = True
+                    if not matched_any:
+                        for ci, ct in enumerate(raw_claims):
+                            if isinstance(ct, str) and ct.strip():
+                                covered_claim_indices.add(ci)
+
+        # Automatic claim-to-JSON numeric verification (respecting explicit bindings)
+        if strict:
+            _check_claim_numbers_against_json(
+                raw_claims,
+                json_leaf_entries,
+                covered_claim_indices,
+                missing_reasons,
+                stale_reasons,
+                closure_warnings,
+                vp.name,
+            )
+
+        lr_raw = vdata.get("lean_reports")
+        declared_lean_reports = [str(x) for x in lr_raw if str(x).strip()] if isinstance(lr_raw, list) else []
+        if strict and (
+            (vdata.get("track") == "formal" and vdata.get("lean_verified") is True)
+            or bool(declared_lean_reports)
+        ):
+            _check_lean_reports_freshness(
+                all_files,
+                resolved_root,
+                ev_items,
+                declared_lean_reports,
+                missing_reasons,
+                stale_reasons,
+                closure_warnings,
+            )
 
     if stale_reasons:
         return {
@@ -857,7 +1195,10 @@ def evaluate_lab_closure(
             "verdict_file": str(primary_vp),
             "round": target_round,
             "light": primary_vmeta["light"],
-            "evidence_level": primary_vmeta["evidence_level"],
+            "evidence_level": min_level,
+            "evidence_level_conflict": evidence_level_conflict,
+            "reviewer_scopes": reviewer_scopes,
+            "warnings": closure_warnings,
             "reasons": stale_reasons + missing_reasons,
         }
 
@@ -870,7 +1211,10 @@ def evaluate_lab_closure(
             "verdict_file": str(primary_vp),
             "round": target_round,
             "light": primary_vmeta["light"],
-            "evidence_level": primary_vmeta["evidence_level"],
+            "evidence_level": min_level,
+            "evidence_level_conflict": evidence_level_conflict,
+            "reviewer_scopes": reviewer_scopes,
+            "warnings": closure_warnings,
             "reasons": missing_reasons,
         }
 
@@ -882,12 +1226,47 @@ def evaluate_lab_closure(
         "verdict_file": str(primary_vp),
         "round": target_round,
         "light": primary_vmeta["light"],
-        "evidence_level": primary_vmeta["evidence_level"],
-        "allowed_scope": primary_vdata.get("summary", ""),
+        "evidence_level": min_level,
+        "allowed_scope": allowed_scope,
+        "evidence_level_conflict": evidence_level_conflict,
+        "reviewer_scopes": reviewer_scopes,
+        "warnings": closure_warnings,
         "verified_claim_count": sum(item[3]["verified_claim_count"] for item in round_entries),
         "verified_manifests": verified_manifests,
         "round_verdicts": [item[0].name for item in round_entries],
     }
+
+
+def evaluate_lab_closure(
+    lab_root: pathlib.Path,
+    *,
+    tag: str = "",
+    round_num: int | None = None,
+    strict: bool = True,
+) -> dict[str, Any]:
+    """Evaluate lab closure; when filtered by tag, still enforce global same-round vetoes."""
+    if not tag:
+        res = _evaluate_closure(lab_root, tag="", round_num=round_num, strict=strict)
+        res["closure_scope"] = "global"
+        return res
+
+    filtered = _evaluate_closure(lab_root, tag=tag, round_num=round_num, strict=strict)
+    eff_round = round_num if round_num is not None else filtered.get("round")
+    global_res = _evaluate_closure(lab_root, tag="", round_num=eff_round, strict=strict)
+    filt_dec = filtered.get("closure_decision")
+    glob_dec = global_res.get("closure_decision")
+    both_ready = (filt_dec == "READY_TO_CLOSE") and (glob_dec == "READY_TO_CLOSE")
+    out = dict(filtered)
+    out["closure_scope"] = "filtered"
+    out["filtered_closure_decision"] = filt_dec
+    out["global_closure_decision"] = glob_dec
+    out["release_ready"] = both_ready
+    if not both_ready and glob_dec != "READY_TO_CLOSE":
+        out["closure_decision"] = glob_dec
+        out["status"] = global_res.get("status", glob_dec)
+        if global_res.get("blocking_verdicts"):
+            out["blocking_verdicts"] = global_res["blocking_verdicts"]
+    return out
 
 
 def cmd_close(args: argparse.Namespace) -> int:
