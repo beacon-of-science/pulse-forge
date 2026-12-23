@@ -22,8 +22,8 @@
    - 分组键（`subject_id` / `patient_id` / `scaffold_id` / `homology_cluster` / `device_id`）或样本 ID 跨 `train / val / test` 重叠，或时间切分发生未来穿越；
    - 在切分前对全量数据做归一化（`StandardScaler` / `MinMax`）、滤波/ICA 自适应、SMOTE 过采样、缺失值填充或特征选择；
    - 测试集标签参与早停、模型选择、决策阈值标定或超参数搜索；
-   - **未核查选模偏差与反复偷看终考集**：多候选、多种子或选轮次后仅提交优胜者单列预测而不做 `eval_controls.py selection-check` / 嵌套重训回放，或 `final_holdout` 已被反复读取（`selection_audit.holdout_access_count > 1`）仍声称 `L3+`；
-   - **遗漏切分检查维度**：须核对 `seal_split.py` 输出的 `checked_dimensions`、`skipped_checks` 及 `UNCHECKED_POTENTIAL_GROUP_COLS` 告警，确保未启用的分组或时间检查未被误写为“已验证无泄漏”；
+   - **未核查选模偏差与反复偷看终考集**：按候选产生方式分级核验——(a) 外部固定候选预测矩阵至少做 `eval_controls.py selection-check`（校正已提交候选，不代表覆盖未提交搜索）；(b) 训练产出的多折 OOF 候选表须说明 `oof_table_selection_only` 不能隔离上游 OOF 间接泄漏，不可等价于完整嵌套 CV；(c) 完整自适应调参/选模管线须运行折外重训回调的 `replay_nested_selection()` 并审查预处理未提前使用外折标签。此外，`final_holdout` 声明或跨轮 `split_id` 累计访问 `> 1` 次仍声称 `L3+` 一律阻断；
+   - **遗漏切分检查维度**：须核对 `seal_split.py` 输出的 `checked_dimensions`、`skipped_checks` 及 `UNCHECKED_POTENTIAL_GROUP_COLS` / `NO_SHARED_TIME_SOURCE_ACROSS_SPLITS` 告警（疑似分组列告警基于内置列名集合，在 `within_subject_windows` 与 `iid_sample` 下主动抑制），确保未实际执行的检查未被误写为“已验证无泄漏”；
    - **Label Shuffle 负控异常通过或检验力不足**（打乱训练标签后测试集 AUROC 明显偏离随机，如 `|mean - 0.5| > 0.15`；严格门禁使用 `eval_controls.py null-check --strict` 拒绝次数不足与零方差假负控）；
    - **离线校准单窗塌缩未披露**（依赖多窗无标签统计的方法未做 `eval_controls.py collapse-check` 与极简减均值对照）；
    - 利用已知混杂捷径（如设备批次 `device_batch`）在分布反转测试集上崩盘却伪装为有效特征；

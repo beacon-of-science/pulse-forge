@@ -28,9 +28,12 @@ import json
 import math
 import os
 import pathlib
+import re
 import stat
 import sys
 from typing import Any
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -85,6 +88,22 @@ def set_file_readonly(path: pathlib.Path) -> None:
         os.chmod(path, stat.S_IMODE(current_mode) & ~0o222)
 
 
+def _cell_str(raw: Any, col: str, row_idx: int, *, allow_empty: bool = False) -> tuple[str, str | None]:
+    """Validate a structural cell value before stringifying (reject None, bool, NaN/Inf)."""
+    if raw is None:
+        return "", f"Row {row_idx} has null value in column '{col}'."
+    if isinstance(raw, bool):
+        return "", f"Row {row_idx} has boolean value in column '{col}'."
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return "", f"Row {row_idx} has non-finite value '{raw}' in column '{col}'."
+    if isinstance(raw, (dict, list)):
+        return "", f"Row {row_idx} has non-scalar value in column '{col}'."
+    s = str(raw).strip()
+    if not s and not allow_empty:
+        return "", f"Row {row_idx} has empty value in column '{col}'."
+    return s, None
+
+
 def load_records(path: pathlib.Path) -> tuple[list[dict[str, Any]], list[str]]:
     suffix = path.suffix.lower()
     if suffix == ".json":
@@ -103,24 +122,49 @@ def load_records(path: pathlib.Path) -> tuple[list[dict[str, Any]], list[str]]:
 
     delimiter = "\t" if suffix == ".tsv" else ","
     with path.open("r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f, delimiter=delimiter)
-        if not reader.fieldnames:
-            raise ValueError(f"Split file has no header row: {path}")
-        rows = list(reader)
-        return rows, list(reader.fieldnames)
+        reader = csv.reader(f, delimiter=delimiter)
+        try:
+            header = next(reader)
+        except StopIteration as exc:
+            raise ValueError(f"Split file has no header row: {path}") from exc
+        if not header or any(not str(h).strip() for h in header):
+            raise ValueError(f"EMPTY_HEADER: split file contains an empty column name: {path}")
+        seen_hdr: set[str] = set()
+        for h in header:
+            hs = str(h)
+            if hs in seen_hdr:
+                raise ValueError(f"DUPLICATE_HEADER: duplicate column name '{hs}' in {path}")
+            seen_hdr.add(hs)
+        rows: list[dict[str, Any]] = []
+        expected_len = len(header)
+        for line_no, vals in enumerate(reader, start=2):
+            if not vals:
+                continue
+            if len(vals) != expected_len:
+                raise ValueError(
+                    f"RAGGED_ROW: row {line_no} in {path.name} has {len(vals)} column(s), expected {expected_len}."
+                )
+            rows.append(dict(zip(header, vals)))
+        return rows, list(header)
 
 
 def parse_time_value(raw: Any) -> tuple[str, float]:
     """Parse numeric timestamp or ISO-8601 date/datetime string into a sortable float."""
-    if raw is None:
-        raise ValueError("Encountered empty/null time value.")
+    if raw is None or isinstance(raw, bool):
+        raise ValueError("Encountered empty/null/boolean time value.")
+    if isinstance(raw, float) and not math.isfinite(raw):
+        raise ValueError("Encountered non-finite time value.")
     s = str(raw).strip()
     if not s:
         raise ValueError("Encountered empty time value.")
     try:
-        return "numeric", float(s)
-    except ValueError:
-        pass
+        fv = float(s)
+        if not math.isfinite(fv):
+            raise ValueError("Encountered non-finite time value.")
+        return "numeric", fv
+    except ValueError as exc:
+        if "non-finite" in str(exc):
+            raise
     iso = s[:-1] + "+00:00" if s.endswith("Z") else s
     parsed = dt.datetime.fromisoformat(iso)
     if parsed.tzinfo is None:
@@ -138,11 +182,16 @@ def validate_time_intervals(
     embargo: float = 0.0,
     enforce_order: bool = True,
     errors: list[str],
-) -> dict[str, dict[str, Any]]:
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Validate point timestamps or half-open intervals [start, end) with optional source grouping and embargo."""
+    check_meta: dict[str, Any] = {
+        "order_comparisons": 0,
+        "interval_comparisons": 0,
+        "embargo_checked": False,
+    }
     if not math.isfinite(embargo) or embargo < 0.0:
         errors.append(f"INVALID_EMBARGO: --embargo must be finite and >= 0, got {embargo}.")
-        return {}
+        return {}, check_meta
 
     use_interval = bool(time_end_col)
     use_advanced = use_interval or bool(time_source_col) or embargo > 0.0
@@ -190,11 +239,9 @@ def validate_time_intervals(
 
             src = "__global__"
             if time_source_col:
-                src = str(row.get(time_source_col, "")).strip()
-                if not src:
-                    errors.append(
-                        f"Empty value in time source column '{time_source_col}' in bucket '{key}' row {idx}."
-                    )
+                src, src_err = _cell_str(row.get(time_source_col), time_source_col, idx)
+                if src_err:
+                    errors.append(f"Invalid time source column '{time_source_col}' in bucket '{key}': {src_err}")
                     continue
 
             time_vals[key].append(t_start)
@@ -240,6 +287,7 @@ def validate_time_intervals(
             for i in range(len(ordered_keys) - 1):
                 earlier, later = ordered_keys[i], ordered_keys[i + 1]
                 if earlier in time_ranges and later in time_ranges:
+                    check_meta["order_comparisons"] += 1
                     max_e = time_ranges[earlier]["max_num"]
                     min_l = time_ranges[later]["min_num"]
                     if not (max_e < min_l):
@@ -253,11 +301,16 @@ def validate_time_intervals(
                 present = [k for k in ordered_keys if k in src_buckets]
                 src_tag = f" (source={src})" if time_source_col else ""
                 for earlier, later in zip(present, present[1:]):
+                    check_meta["order_comparisons"] += 1
                     max_e_item = max(src_buckets[earlier], key=lambda it: it[1])
                     min_l_item = min(src_buckets[later], key=lambda it: it[0])
                     max_e, max_e_raw = max_e_item[1], max_e_item[3]
                     min_l, min_l_raw = min_l_item[0], min_l_item[2]
                     if use_interval or embargo > 0.0:
+                        if use_interval:
+                            check_meta["interval_comparisons"] += 1
+                        if embargo > 0.0:
+                            check_meta["embargo_checked"] = True
                         if min_l - max_e < embargo - 1e-12:
                             errors.append(
                                 f"TIME_LEAKAGE on [{time_col}, {time_end_col or time_col}){src_tag}: "
@@ -270,35 +323,53 @@ def validate_time_intervals(
                                 f"TIME_LEAKAGE on '{time_col}'{src_tag}: max({earlier})={max_e_raw} "
                                 f"is not strictly earlier than min({later})={min_l_raw}"
                             )
-    elif use_interval:
-        # Unordered multi-fold CV with intervals: reject cross-fold overlapping windows within same source.
+    elif use_interval or embargo > 0.0:
+        # Unordered multi-fold CV: check cross-fold window overlaps and/or point-time embargo gaps per source.
         for src in sorted(all_windows_by_source.keys()):
             wins = sorted(all_windows_by_source[src], key=lambda it: (it[0], it[1]))
             src_tag = f" (source={src})" if time_source_col else ""
-            # Compare overlapping pairs across different folds
             active: list[tuple[float, float, str, str, str, int]] = []
             reported = 0
             for item in wins:
                 t_s, t_e, key, raw_s_str, raw_e_str, _idx = item
-                # Prune items that end strictly before t_s - embargo
-                active = [a for a in active if a[1] + embargo > t_s + 1e-12]
+                if use_interval:
+                    active = [a for a in active if a[1] + embargo > t_s + 1e-12]
+                else:
+                    active = [a for a in active if a[0] + embargo > t_s + 1e-12]
                 for a in active:
                     if a[2] != key:
-                        gap_val = max(a[0], t_s) - min(a[1], t_e)
-                        if gap_val < embargo - 1e-12:
-                            errors.append(
-                                f"TIME_LEAKAGE: cross-fold window overlap{src_tag} between "
-                                f"fold '{a[2]}' [{a[3]}, {a[4]}) and fold '{key}' [{raw_s_str}, {raw_e_str}) "
-                                f"(gap={gap_val:g} < embargo={embargo:g})"
-                            )
-                            reported += 1
-                            if reported >= 10:
-                                break
+                        check_meta["interval_comparisons"] += 1
+                        if embargo > 0.0:
+                            check_meta["embargo_checked"] = True
+                        if use_interval:
+                            gap_val = max(a[0], t_s) - min(a[1], t_e)
+                            if gap_val < embargo - 1e-12:
+                                errors.append(
+                                    f"TIME_LEAKAGE: cross-fold window overlap{src_tag} between "
+                                    f"fold '{a[2]}' [{a[3]}, {a[4]}) and fold '{key}' [{raw_s_str}, {raw_e_str}) "
+                                    f"(gap={gap_val:g} < embargo={embargo:g})"
+                                )
+                                reported += 1
+                        else:
+                            gap_val = t_s - a[0]
+                            if gap_val < embargo - 1e-12:
+                                errors.append(
+                                    f"TIME_LEAKAGE: cross-fold point embargo violation{src_tag} between "
+                                    f"fold '{a[2]}' (t={a[3]}) and fold '{key}' (t={raw_s_str}) "
+                                    f"(gap={gap_val:g} < embargo={embargo:g})"
+                                )
+                                reported += 1
+                        if reported >= 10:
+                            break
                 if reported >= 10:
                     break
                 active.append(item)
+            if check_meta["interval_comparisons"] == 0 and len({w[2] for w in wins}) >= 2:
+                check_meta["interval_comparisons"] += 1
+                if embargo > 0.0:
+                    check_meta["embargo_checked"] = True
 
-    return time_ranges
+    return time_ranges, check_meta
 
 
 def validate_splits(
@@ -345,9 +416,9 @@ def validate_splits(
     unknown_splits: set[str] = set()
 
     for idx, row in enumerate(rows, start=1):
-        sp = str(row.get(split_col, "")).strip()
-        if not sp:
-            errors.append(f"Row {idx} has empty split value in column '{split_col}'.")
+        sp, sp_err = _cell_str(row.get(split_col), split_col, idx)
+        if sp_err:
+            errors.append(sp_err)
             continue
         split_counts[sp] += 1
         rows_by_split[sp].append(row)
@@ -355,9 +426,9 @@ def validate_splits(
             unknown_splits.add(sp)
 
         if id_col:
-            sid = str(row.get(id_col, "")).strip()
-            if not sid:
-                errors.append(f"Row {idx} has empty id value in column '{id_col}'.")
+            sid, sid_err = _cell_str(row.get(id_col), id_col, idx)
+            if sid_err:
+                errors.append(sid_err)
             else:
                 if sid in seen_ids_within[sp]:
                     dup_ids_within.append(f"{sp}:{sid}")
@@ -365,15 +436,18 @@ def validate_splits(
                 id_sets[sp].add(sid)
 
         if group_col:
-            gid = str(row.get(group_col, "")).strip()
-            if not gid:
-                errors.append(f"Row {idx} has empty group value in column '{group_col}'.")
+            gid, gid_err = _cell_str(row.get(group_col), group_col, idx)
+            if gid_err:
+                errors.append(gid_err)
             else:
                 group_sets[sp].add(gid)
 
         if label_col:
-            lbl = str(row.get(label_col, "")).strip()
-            label_dist[sp][lbl] += 1
+            lbl, lbl_err = _cell_str(row.get(label_col), label_col, idx)
+            if lbl_err:
+                errors.append(lbl_err)
+            else:
+                label_dist[sp][lbl] += 1
 
     if unknown_splits:
         errors.append(
@@ -412,8 +486,9 @@ def validate_splits(
                     )
 
     time_ranges: dict[str, dict[str, Any]] = {}
+    time_check_meta: dict[str, Any] = {"order_comparisons": 0, "interval_comparisons": 0, "embargo_checked": False}
     if time_col:
-        time_ranges = validate_time_intervals(
+        time_ranges, time_check_meta = validate_time_intervals(
             rows_by_split,
             ordered_present,
             time_col=time_col,
@@ -431,6 +506,7 @@ def validate_splits(
         "group_counts": {k: len(group_sets[k]) for k in sorted(group_sets.keys())} if group_col else {},
         "label_distribution": {k: dict(sorted(v.items())) for k, v in sorted(label_dist.items())} if label_col else {},
         "time_ranges": time_ranges,
+        "time_check_meta": time_check_meta,
         "id_overlaps": id_overlaps,
         "group_overlaps": group_overlaps,
     }
@@ -541,9 +617,9 @@ def validate_explicit_folds(
 
     by_fold: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for idx, row in enumerate(rows, start=1):
-        fv = str(row.get(fold_col, "")).strip()
-        if not fv:
-            errors.append(f"Row {idx} has empty fold value in column '{fold_col}'.")
+        fv, fv_err = _cell_str(row.get(fold_col), fold_col, idx)
+        if fv_err:
+            errors.append(fv_err)
             continue
         by_fold[fv].append(row)
 
@@ -553,6 +629,7 @@ def validate_explicit_folds(
 
     fold_stats: dict[str, Any] = {}
     fold_counts: dict[str, int] = {}
+    agg_time_meta: dict[str, Any] = {"order_comparisons": 0, "interval_comparisons": 0, "embargo_checked": False}
     for fv in ordered_folds:
         f_rows = by_fold[fv]
         fold_counts[fv] = len(f_rows)
@@ -573,6 +650,10 @@ def validate_explicit_folds(
         )
         for fe in f_errors:
             errors.append(f"[fold={fv}] {fe}")
+        tm = f_stats.get("time_check_meta", {}) if isinstance(f_stats, dict) else {}
+        agg_time_meta["order_comparisons"] += int(tm.get("order_comparisons", 0))
+        agg_time_meta["interval_comparisons"] += int(tm.get("interval_comparisons", 0))
+        agg_time_meta["embargo_checked"] = bool(agg_time_meta["embargo_checked"] or tm.get("embargo_checked", False))
         fold_stats[fv] = f_stats
 
     stats: dict[str, Any] = {
@@ -586,6 +667,7 @@ def validate_explicit_folds(
         "group_counts": {},
         "label_distribution": {},
         "time_ranges": {},
+        "time_check_meta": agg_time_meta,
         "id_overlaps": {},
         "group_overlaps": {},
         "warnings": [],
@@ -635,17 +717,17 @@ def validate_fold_assignment(
     fold_label_dist: dict[str, dict[str, int]] = collections.defaultdict(lambda: collections.Counter())
 
     for idx, row in enumerate(rows, start=1):
-        fv = str(row.get(fold_col, "")).strip()
-        if not fv:
-            errors.append(f"Row {idx} has empty fold value in column '{fold_col}'.")
+        fv, fv_err = _cell_str(row.get(fold_col), fold_col, idx)
+        if fv_err:
+            errors.append(fv_err)
             continue
         by_fold[fv].append(row)
         fold_counts[fv] += 1
 
         if id_col:
-            sid = str(row.get(id_col, "")).strip()
-            if not sid:
-                errors.append(f"Row {idx} has empty id value in column '{id_col}'.")
+            sid, sid_err = _cell_str(row.get(id_col), id_col, idx)
+            if sid_err:
+                errors.append(sid_err)
             else:
                 if sid in seen_ids_global:
                     dup_ids.append(f"{sid}({seen_ids_global[sid]},{fv})")
@@ -654,16 +736,19 @@ def validate_fold_assignment(
                 id_to_folds[sid].add(fv)
 
         if group_col:
-            gid = str(row.get(group_col, "")).strip()
-            if not gid:
-                errors.append(f"Row {idx} has empty group value in column '{group_col}'.")
+            gid, gid_err = _cell_str(row.get(group_col), group_col, idx)
+            if gid_err:
+                errors.append(gid_err)
             else:
                 group_to_folds[gid].add(fv)
                 fold_groups[fv].add(gid)
 
         if label_col:
-            lbl = str(row.get(label_col, "")).strip()
-            fold_label_dist[fv][lbl] += 1
+            lbl, lbl_err = _cell_str(row.get(label_col), label_col, idx)
+            if lbl_err:
+                errors.append(lbl_err)
+            else:
+                fold_label_dist[fv][lbl] += 1
 
     fold_order = sorted(by_fold.keys(), key=_fold_sort_key)
     if len(fold_order) < 2:
@@ -690,8 +775,9 @@ def validate_fold_assignment(
                 group_overlaps.setdefault(key, []).append(gid)
 
     time_ranges: dict[str, dict[str, Any]] = {}
+    time_check_meta: dict[str, Any] = {"order_comparisons": 0, "interval_comparisons": 0, "embargo_checked": False}
     if time_col:
-        time_ranges = validate_time_intervals(
+        time_ranges, time_check_meta = validate_time_intervals(
             rows_by_bucket=by_fold,
             ordered_keys=fold_order,
             time_col=time_col,
@@ -735,6 +821,7 @@ def validate_fold_assignment(
         "group_counts": fold_group_counts,
         "label_distribution": fold_label_out,
         "time_ranges": time_ranges,
+        "time_check_meta": time_check_meta,
         "id_overlaps": id_overlaps,
         "group_overlaps": group_overlaps,
         "warnings": warnings,
@@ -760,6 +847,13 @@ def dispatch_validate(
     test_name: str = "test",
     generalization_target: str = "",
 ) -> tuple[list[str], dict[str, Any]]:
+    if group_col:
+        structural_cols = {c for c in (split_col, fold_col, id_col, label_col) if c}
+        if group_col in structural_cols:
+            return [
+                f"INVALID_GROUP_COL: --group-col '{group_col}' cannot overlap split/fold/id/label structural columns {sorted(structural_cols)}."
+            ], {}
+
     if not fold_col:
         errors, stats = validate_splits(
             rows=rows,
@@ -830,6 +924,11 @@ def dispatch_validate(
             "MISSING_ORDERED_FOLDS_FOR_TARGET: --generalization-target=future_time with fold_assignment requires --ordered-folds."
         )
 
+    tm = stats.get("time_check_meta", {}) if isinstance(stats, dict) else {}
+    order_cmp = int(tm.get("order_comparisons", 0))
+    interval_cmp = int(tm.get("interval_comparisons", 0))
+    embargo_chk = bool(tm.get("embargo_checked", False))
+
     checked_dimensions: list[str] = ["split_partition"]
     skipped_checks: list[str] = []
     if id_col:
@@ -841,16 +940,19 @@ def dispatch_validate(
     else:
         skipped_checks.append("group_disjointness")
     if time_col:
-        if not fold_col or cv_mode == "explicit_folds" or ordered_folds:
+        if (not fold_col or cv_mode == "explicit_folds" or ordered_folds) and order_cmp > 0:
             checked_dimensions.append("time_order")
         else:
             skipped_checks.append("time_order")
-        if time_end_col:
+        if time_end_col and interval_cmp > 0:
             checked_dimensions.append("time_interval_overlap")
         else:
             skipped_checks.append("time_interval_overlap")
         if embargo > 0.0:
-            checked_dimensions.append("embargo_gap")
+            if embargo_chk:
+                checked_dimensions.append("embargo_gap")
+            else:
+                skipped_checks.append("embargo_gap")
     else:
         skipped_checks.append("time_order")
         skipped_checks.append("time_interval_overlap")
@@ -859,8 +961,18 @@ def dispatch_validate(
     else:
         skipped_checks.append("label_distribution")
 
+    if time_col and order_cmp == 0 and interval_cmp == 0:
+        if generalization_target == "future_time":
+            errors.append(
+                "NO_TIME_ORDER_COMPARISON_FOR_TARGET: --generalization-target=future_time had zero cross-split/cross-fold time comparisons."
+            )
+
     if stats:
         warnings = list(stats.get("warnings", []))
+        if time_col and order_cmp == 0 and interval_cmp == 0:
+            warnings.append(
+                "NO_SHARED_TIME_SOURCE_ACROSS_SPLITS: zero cross-split/cross-fold time comparisons were actually executed."
+            )
         if not group_col and generalization_target not in ("within_subject_windows", "iid_sample"):
             suspect = [c for c in columns if c.strip().lower() in POTENTIAL_GROUP_COLS]
             if suspect:
@@ -882,7 +994,11 @@ def cmd_seal(args: argparse.Namespace) -> int:
         return 1
 
     out_path = pathlib.Path(args.out).resolve()
-    rows, columns = load_records(target)
+    try:
+        rows, columns = load_records(target)
+    except (OSError, ValueError, json.JSONDecodeError, csv.Error) as exc:
+        print(json.dumps({"status": "FAIL", "target_file": str(target), "errors": [str(exc)]}, ensure_ascii=False), file=sys.stderr)
+        return 1
     errors, stats = dispatch_validate(
         rows=rows,
         columns=columns,
@@ -1035,7 +1151,14 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print(json.dumps({"status": "FAIL", "error": f"Manifest not found: {manifest_path}"}), file=sys.stderr)
         return 1
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(json.dumps({"status": "FAIL", "error": f"INVALID_MANIFEST_JSON: {exc}"}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    if not isinstance(manifest, dict):
+        print(json.dumps({"status": "FAIL", "error": "INVALID_MANIFEST: root must be a JSON object."}, ensure_ascii=False), file=sys.stderr)
+        return 1
     target_str = args.target if args.target else manifest.get("target_file", "")
     if not target_str:
         print(json.dumps({"status": "FAIL", "error": "No target specified and manifest lacks target_file"}), file=sys.stderr)
@@ -1049,6 +1172,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     actual_bytes = target.stat().st_size
     actual_sha = sha256_file(target)
     errors: list[str] = []
+    warnings_out: list[str] = []
     if actual_bytes != manifest.get("bytes") or actual_sha != manifest.get("sha256"):
         errors.append(
             f"SHA256_MISMATCH: expected bytes={manifest.get('bytes')} sha256={manifest.get('sha256')}, "
@@ -1056,9 +1180,17 @@ def cmd_verify(args: argparse.Namespace) -> int:
         )
 
     cfg = manifest.get("config", {})
+    if not isinstance(cfg, dict):
+        errors.append("INVALID_MANIFEST_CONFIG: 'config' must be an object.")
+        cfg = {}
     computed_root_hash = _anchor.compute_split_root_hash(actual_sha, actual_bytes, cfg)
     manifest_root_hash = manifest.get("root_hash")
-    if manifest_root_hash is not None and manifest_root_hash != computed_root_hash:
+    if manifest_root_hash is None or not (isinstance(manifest_root_hash, str) and _HEX64_RE.match(manifest_root_hash)):
+        if getattr(args, "allow_legacy_no_root_hash", False):
+            warnings_out.append("LEGACY_MANIFEST_MISSING_ROOT_HASH: allowed via --allow-legacy-no-root-hash.")
+        else:
+            errors.append("MISSING_ROOT_HASH: manifest must contain a 64-hex lowercase 'root_hash'.")
+    elif manifest_root_hash != computed_root_hash:
         errors.append(f"ROOT_HASH_MISMATCH: expected={manifest_root_hash} actual={computed_root_hash}")
 
     anchor_errors: list[str] = []
@@ -1072,7 +1204,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
         anchor_verified = len(anchor_errors) == 0
         errors.extend(anchor_errors)
 
-    rows, columns = load_records(target)
+    try:
+        rows, columns = load_records(target)
+    except (OSError, ValueError, json.JSONDecodeError, csv.Error) as exc:
+        errors.append(str(exc))
+        rows, columns = [], []
+
     leak_errors, leak_stats = dispatch_validate(
         rows=rows,
         columns=columns,
@@ -1093,11 +1230,19 @@ def cmd_verify(args: argparse.Namespace) -> int:
     )
     errors.extend(leak_errors)
 
+    recomputed_cv_mode = leak_stats.get("cv_mode", "single_split") if leak_stats else ("fold_assignment" if cfg.get("fold_col") else "single_split")
+    manifest_cv_mode = manifest.get("cv_mode")
+    if isinstance(manifest_cv_mode, str) and manifest_cv_mode and manifest_cv_mode != recomputed_cv_mode:
+        errors.append(f"CV_MODE_MISMATCH: manifest='{manifest_cv_mode}' recomputed='{recomputed_cv_mode}'.")
+
+    if leak_stats and leak_stats.get("warnings"):
+        warnings_out.extend(leak_stats["warnings"])
+
     ok = len(errors) == 0
     report: dict[str, Any] = {
         "status": "PASS" if ok else "FAIL",
         "schema": SCHEMA_VERSION,
-        "cv_mode": manifest.get("cv_mode", "single_split"),
+        "cv_mode": recomputed_cv_mode,
         "target_file": str(target),
         "manifest": str(manifest_path),
         "root_hash": computed_root_hash,
@@ -1110,14 +1255,20 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "anchor_errors": anchor_errors,
         "errors": errors,
     }
-    if leak_stats and leak_stats.get("warnings"):
-        report["warnings"] = leak_stats["warnings"]
+    if warnings_out:
+        report["warnings"] = warnings_out
     print(json.dumps(report, ensure_ascii=False), file=(sys.stdout if ok else sys.stderr))
     return 0 if ok else 1
 
 
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # type: ignore[override]
+        print(json.dumps({"status": "FAIL", "error": f"INVALID_ARGUMENTS: {message}"}, ensure_ascii=False), file=sys.stderr)
+        sys.exit(2)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Cross-disciplinary data-split leakage verifier & SHA-256 sealer.")
+    p = _JsonArgumentParser(description="Cross-disciplinary data-split leakage verifier & SHA-256 sealer.")
     sub = p.add_subparsers(dest="command", required=True)
 
     ps = sub.add_parser("seal", help="Validate disjointness/time-order and seal a split file.")
@@ -1153,15 +1304,26 @@ def build_parser() -> argparse.ArgumentParser:
     pv.add_argument("target", nargs="?", default="", help="Optional target split file override.")
     pv.add_argument("--manifest", required=True, help="Path to split manifest JSON.")
     pv.add_argument("--anchor-file", default="", help="Optional anti-backdating anchor receipt JSON to verify.")
+    pv.add_argument(
+        "--allow-legacy-no-root-hash",
+        action="store_true",
+        help="Allow verifying legacy manifests lacking root_hash (emits warning).",
+    )
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    if args.command == "seal":
-        return cmd_seal(args)
-    return cmd_verify(args)
+    try:
+        parser = build_parser()
+        args = parser.parse_args(argv)
+        if args.command == "seal":
+            return cmd_seal(args)
+        return cmd_verify(args)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
+    except Exception as exc:
+        print(json.dumps({"status": "FAIL", "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -181,6 +181,8 @@ def validate_verdict_live(verdict_path: pathlib.Path, scripts_dir: pathlib.Path)
         parsed = json.loads(raw)
     except json.JSONDecodeError:
         parsed = {"errors": [raw or "Failed to parse validator output."]}
+    raw_round = parsed.get("round", 0)
+    safe_round = raw_round if type(raw_round) is int else 0
     return {
         "verdict_file": str(verdict_path),
         "valid": res.returncode == 0,
@@ -188,14 +190,15 @@ def validate_verdict_live(verdict_path: pathlib.Path, scripts_dir: pathlib.Path)
         "release_ready": bool(parsed.get("release_ready", False)),
         "closure_decision": parsed.get("closure_decision", "INVALID_VERDICT" if res.returncode != 0 else "UNKNOWN"),
         "status": "PASS" if res.returncode == 0 else "FAIL",
-        "tag": parsed.get("tag", verdict_path.stem),
-        "track": parsed.get("track", ""),
-        "round": parsed.get("round", 0),
+        "tag": parsed.get("tag", verdict_path.stem) if isinstance(parsed.get("tag"), str) else verdict_path.stem,
+        "track": parsed.get("track", "") if isinstance(parsed.get("track"), str) else "",
+        "round": safe_round,
         "light": parsed.get("light", "?"),
         "evidence_level": parsed.get("evidence_level", "?"),
         "open_counts": parsed.get("open_counts", {}),
         "open_p0_p1": parsed.get("open_p0_p1", 0),
         "open_total": parsed.get("open_total", 0),
+        "warnings": parsed.get("warnings", []),
         "errors": parsed.get("errors", []),
     }
 
@@ -231,19 +234,28 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             stream_p = pathlib.Path(meta.get("stream_jsonl", ""))
             usage = extract_token_usage(stream_p) if meta.get("stream_jsonl") else None
+            has_manifest = bool(meta.get("sealed_manifest"))
+            run_state = meta.get("state", "")
+            preflight_chk = meta.get("preflight_seal_check") or ("UNKNOWN" if has_manifest else "SKIPPED")
+            postflight_chk = meta.get("postflight_seal_check") or (
+                ("NOT_RUN" if run_state == "DRY_RUN" else "UNKNOWN") if has_manifest else "SKIPPED"
+            )
             sessions.append({
                 "tag": meta.get("tag", ""),
                 "backend": meta.get("backend", "codex"),
                 "model": meta.get("model", ""),
                 "role": meta.get("role", ""),
                 "stance": meta.get("stance"),
-                "state": meta.get("state", ""),
+                "state": run_state,
                 "session_id": meta.get("session_id", ""),
                 "exit_code": meta.get("exit_code"),
+                "backend_exit_code": meta.get("backend_exit_code"),
                 "elapsed_sec": meta.get("elapsed_sec"),
                 "sandbox": meta.get("sandbox", ""),
-                "preflight_seal_check": meta.get("preflight_seal_check") or ("VERIFIED" if meta.get("sealed_manifest") else "SKIPPED"),
-                "postflight_seal_check": meta.get("postflight_seal_check") or ("VERIFIED" if meta.get("sealed_manifest") else "SKIPPED"),
+                "preflight_seal_check": preflight_chk,
+                "postflight_seal_check": postflight_chk,
+                "seal_error": meta.get("seal_error"),
+                "visible_inputs": meta.get("visible_inputs"),
                 "input_tokens": usage["input_tokens"] if usage else None,
                 "output_tokens": usage["output_tokens"] if usage else None,
                 "updated_at_utc": meta.get("updated_at_utc", ""),
@@ -253,13 +265,7 @@ def main(argv: list[str] | None = None) -> int:
             if m_res.get("schema") != "pulse-forge.anchor-receipt.v1":
                 manifests.append(m_res)
         elif fp.name.startswith("audit_verdict") and fp.suffix == ".json":
-            try:
-                vdata = json.loads(fp.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                verdicts.append(validate_verdict_live(fp, scripts_dir))
-                continue
-            if isinstance(vdata, dict) and vdata.get("schema") == "pulse-forge.audit-verdict.v1":
-                verdicts.append(validate_verdict_live(fp, scripts_dir))
+            verdicts.append(validate_verdict_live(fp, scripts_dir))
         elif fp.name.startswith("lean_verify") and fp.suffix == ".json":
             try:
                 ldata = json.loads(fp.read_text(encoding="utf-8"))
@@ -279,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sessions.sort(key=lambda s: s.get("updated_at_utc", ""))
     manifests.sort(key=lambda m: m.get("manifest", ""))
-    verdicts.sort(key=lambda v: (v.get("round", 0), v.get("tag", "")))
+    verdicts.sort(key=lambda v: (v.get("round") if type(v.get("round")) is int else 0, str(v.get("tag", ""))))
     lean_checks.sort(key=lambda lc: lc.get("file", ""))
 
     has_seal_fail = any(m["status"] == "FAIL" for m in manifests)
@@ -311,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
         "manifests": manifests,
         "verdicts": verdicts,
         "lean_checks": lean_checks,
+        "warnings": closure_summary.get("warnings", []) if isinstance(closure_summary, dict) else [],
         "closure_reasons": closure_summary.get("reasons", []) if isinstance(closure_summary, dict) else [],
     }
 

@@ -21,9 +21,12 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import stat
 import sys
 from typing import Any
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _SCRIPTS_DIR = str(pathlib.Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
@@ -242,14 +245,25 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print(json.dumps({"status": "FAIL", "error": f"Manifest not found: {manifest_path}"}), file=sys.stderr)
         return 1
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(json.dumps({"status": "FAIL", "error": f"INVALID_MANIFEST_JSON: {exc}"}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    if not isinstance(manifest, dict):
+        print(json.dumps({"status": "FAIL", "error": "INVALID_MANIFEST: root must be a JSON object."}, ensure_ascii=False), file=sys.stderr)
+        return 1
     target_str = args.target if args.target else manifest.get("target_root", "")
     if not target_str:
         print(json.dumps({"status": "FAIL", "error": "No target specified and manifest lacks target_root"}), file=sys.stderr)
         return 1
 
     target = pathlib.Path(target_str).resolve()
-    live = scan_target(target)
+    try:
+        live = scan_target(target)
+    except (OSError, FileNotFoundError) as exc:
+        print(json.dumps({"status": "FAIL", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
 
     exp_files: dict[str, dict[str, Any]] = manifest.get("files", {})
     got_files: dict[str, dict[str, Any]] = live["files"]
@@ -274,7 +288,19 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     computed_root_hash = _anchor.compute_oracle_root_hash(live["files"], live["junctions"])
     manifest_root_hash = manifest.get("root_hash")
-    root_hash_mismatch = bool(manifest_root_hash is not None and manifest_root_hash != computed_root_hash)
+    missing_root_hash = manifest_root_hash is None or not (
+        isinstance(manifest_root_hash, str) and _HEX64_RE.match(manifest_root_hash)
+    )
+    root_hash_mismatch = bool(not missing_root_hash and manifest_root_hash != computed_root_hash)
+    root_hash_error = ""
+    warnings_out: list[str] = []
+    if missing_root_hash:
+        if getattr(args, "allow_legacy_no_root_hash", False):
+            warnings_out.append("LEGACY_MANIFEST_MISSING_ROOT_HASH: allowed via --allow-legacy-no-root-hash.")
+        else:
+            root_hash_error = "MISSING_ROOT_HASH: manifest must contain a 64-hex lowercase 'root_hash'."
+    elif root_hash_mismatch:
+        root_hash_error = f"ROOT_HASH_MISMATCH: expected={manifest_root_hash} actual={computed_root_hash}"
 
     anchor_errors: list[str] = []
     anchor_verified: bool | None = None
@@ -286,7 +312,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         )
         anchor_verified = len(anchor_errors) == 0
 
-    ok = not (missing or unexpected or mismatched or junction_diffs or root_hash_mismatch or anchor_errors)
+    ok = not (missing or unexpected or mismatched or junction_diffs or root_hash_error or anchor_errors)
     report: dict[str, Any] = {
         "status": "PASS" if ok else "FAIL",
         "target_root": str(target),
@@ -302,15 +328,23 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "anchor_verified": anchor_verified,
         "anchor_errors": anchor_errors,
     }
-    if root_hash_mismatch:
-        report["error"] = f"ROOT_HASH_MISMATCH: expected={manifest_root_hash} actual={computed_root_hash}"
+    if warnings_out:
+        report["warnings"] = warnings_out
+    if root_hash_error:
+        report["error"] = root_hash_error
     stream = sys.stdout if ok else sys.stderr
     print(json.dumps(report, ensure_ascii=False), file=stream)
     return 0 if ok else 1
 
 
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # type: ignore[override]
+        print(json.dumps({"status": "FAIL", "error": f"INVALID_ARGUMENTS: {message}"}, ensure_ascii=False), file=sys.stderr)
+        sys.exit(2)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Physical read-only oracle sealer & verifier (junction-safe).")
+    p = _JsonArgumentParser(description="Physical read-only oracle sealer & verifier (junction-safe).")
     sub = p.add_subparsers(dest="command", required=True)
 
     p_seal = sub.add_parser("seal", help="Compute SHA-256 manifest and optionally lock files read-only.")
@@ -326,15 +360,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("target", nargs="?", default="", help="Target path (optional; defaults to manifest target_root).")
     p_ver.add_argument("--manifest", required=True, help="Path to sealed manifest JSON.")
     p_ver.add_argument("--anchor-file", default="", help="Optional anti-backdating anchor receipt JSON to verify.")
+    p_ver.add_argument(
+        "--allow-legacy-no-root-hash",
+        action="store_true",
+        help="Allow verifying legacy manifests lacking root_hash (emits warning).",
+    )
     return p
 
 
 def main() -> int:
-    parser = build_parser()
-    args = parser.parse_args()
-    if args.command == "seal":
-        return cmd_seal(args)
-    return cmd_verify(args)
+    try:
+        parser = build_parser()
+        args = parser.parse_args()
+        if args.command == "seal":
+            return cmd_seal(args)
+        return cmd_verify(args)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
+    except Exception as exc:
+        print(json.dumps({"status": "FAIL", "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

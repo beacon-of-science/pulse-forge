@@ -194,11 +194,12 @@ class PulseForgeV23Tests(unittest.TestCase):
         # but when evaluated on fold 0..3 symmetrically, design a reversal case:
         # 4 folds of 2 samples each: baseline=0.50 on all folds (0.4, 0.6); challenger wins in 1 fold and loses heavily in another.
         spec = [
-            # Post-hoc winner beats baseline (0.6875 vs 0.53125), while leave-one-fold-out selection drops to 0.40625.
-            ("0", 0, 0.23, 0.22), ("0", 1, 0.95, 0.42),
-            ("1", 0, 0.90, 0.03), ("1", 1, 0.03, 0.22),
-            ("2", 0, 0.03, 0.44), ("2", 1, 0.54, 0.50),
-            ("3", 0, 0.94, 0.23), ("3", 1, 0.38, 0.23),
+            # All fold complements have AUROC >= 0.5, so two-sided and right-tail share the same exact objective:
+            # base=0.6875, chall=0.8125, cross-fold selected=0.625 (reverses +0.125 gain to -0.0625).
+            ("0", 0, 0.07, 0.28), ("0", 1, 0.74, 0.24),
+            ("1", 0, 0.26, 0.29), ("1", 1, 0.16, 0.46),
+            ("2", 0, 0.08, 0.16), ("2", 1, 0.84, 0.45),
+            ("3", 0, 0.87, 0.26), ("3", 1, 0.67, 0.96),
         ]
         for idx, (fk, yv, bs, cs) in enumerate(spec):
             base_rows.append({"id": f"r{idx}", "fold": fk, "y_true": yv, "y_score": bs})

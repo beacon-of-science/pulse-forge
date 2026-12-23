@@ -66,8 +66,9 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" compare "<cand_preds.c
 # 管线重训 Label-Shuffle 汇总核验（双侧均值 + 单次最大偏差 + 标准差门禁；--strict 强制足量次数并拒绝零方差常数分数）
 python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" null-check --scores 0.47 0.52 0.49 0.54 0.48 --max-single-dev 0.25 --max-std 0.15 --strict
 
-# 多候选选模偏差置换检验（同一批打乱标签比较固定赢家与最大统计量，可加 --fold-col 做折外表级选模回放）
-python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" selection-check "<candidates.csv>" --y-col y_true --score-prefix cand_ --fold-col fold --n-perms 999 --seed 42
+# 多候选选模偏差置换检验（单表宽矩阵 / 多文件对齐；--tail 支持 two-sided 或 right；--fold-col 仅做表级回放，若组跨折默认拒绝对齐）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" selection-check "<candidates.csv>" --y-col y_true --score-prefix cand_ --tail two-sided --fold-col fold --group-col subject_id --n-perms 999 --seed 42
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" selection-check --candidate-files "<cand_base.csv>" "<cand_alt.csv>" --id-col record_id --y-col y_true --score-col y_score --group-col subject_id --tail right --n-perms 999 --seed 42
 
 # 单窗常数预测塌缩检测
 python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" collapse-check --input-file "<preds.csv>" --score-col y_score
@@ -86,9 +87,13 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/audit_verdict.py" close "<LAB_ROOT>" --s
 python3 -B -X utf8 "<SKILL_DIR>/scripts/audit_verdict.py" build-fix-prompt --verdict "<AUDIT_DIR>/audit_verdict_R1.json" --oracle-manifest "<MANIFEST_OUT>/oracle_v2.json" --out "<LAB_ROOT>/fix_prompt_r2.md"
 ```
 
-### 严格结项的数值绑定
+### 严格结项的数值绑定与终考集封顶
 
-在 `close --strict` 下，含数字的 `verified_claims` 会按词级配对校验到 `evidence_files` 中的 JSON 指标叶子；涉及同名指标（如基线与候选模型均有 `auroc`）、百分比、科学计数法或显式舍入容差时，建议同时填写 `evidence_sha256` 与 `claim_bindings`（`file`、`field`、`expected` 为必填，`tol` 必须是非负有限数字，`claim` 可选为 0 基下标或原文）。
+`audit_verdict.py validate` 仅验证单份裁决单的结构、枚举、一致性与声明级 `declaration_ready`（兼容字段 `release_ready`）；只有 `audit_verdict.py close <LAB_ROOT> --strict` 才会现场核验封印清单、防回溯回执、独立证据文件（拒绝裁决自身或封装清单充当唯一证据）、跨轮/多审稿人终考集访问封顶与数值绑定。
+
+在 `close --strict` 下，含数字的 `verified_claims` 的每个数值都必须通过显式 `claim_bindings` 或词级配对校验到 `evidence_files` 中的 JSON 指标叶子（同一句内出现未核验的新指标会直接返回 `INCOMPLETE`，不再仅发警告）。`claim_bindings` 中的 `file` 必须列在 `evidence_files` 内，且不支持无命中时兜底覆盖全部声明。涉及同名指标（如基线与候选模型均有 `auroc`）、百分比、科学计数法或显式舍入容差时，建议同时填写 `evidence_sha256` 与 `claim_bindings`（`file`、`field`、`expected` 为必填，`tol` 必须是非负有限数字，`claim` 可选为 0 基下标或原文）。
+
+`selection_audit` 可选字段包括 `candidate_count`、`selection_method`、`evaluation_split_role`（`dev_regression` / `final_holdout` / `nested_cv`）、`split_id`（用于跨轮追踪同一终考集）、`holdout_access_count`（当角色为 `final_holdout` 时必须为正整数）与 `equal_budget_baseline`。同一 `split_id` 跨轮或同轮任一审稿人累计访问 `> 1` 次时，`L3+` 裁决在 `validate` 与 `close --strict` 均返 `STALE`（且 `--tag` 过滤始终继承全局最保守证据等级）。
 
 单指标绑定示例：
 
@@ -143,6 +148,10 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/invoke_research.py" \
   --role spark --tag "SPARK_HTTP" --lab-root "<LAB_ROOT>" \
   --crystal-files "<LAB_ROOT>/CRYSTAL_stage0.md" --inline-files --max-inline-bytes 262144 \
   --prompt "独立核查这份题面中最容易出错的假设与混杂。"
+
+# 注意：openai-compat 续接时若变更 --api-base，须显式传 --allow-cross-endpoint-resume（若历史含内联附件，还须同时传 --inline-files）。
+# 会话元数据 visible_inputs 会分别记录 copied_crystal_files、referenced_context_files、inlined_files、historical_inlined_files 与 effective_sent_files；
+# 对不含显式封印记录的遗留会话，pulse_status.py 会将缺失检查标为 UNKNOWN（DRY_RUN 后验标为 NOT_RUN）。
 
 # 异构双净室正反对撞（若任一方使用 openai-compat，同样需显式传 --inline-files）
 python3 -B -X utf8 "<SKILL_DIR>/scripts/dialectic_spark.py" \
