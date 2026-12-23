@@ -22,7 +22,9 @@
    - 分组键（`subject_id` / `patient_id` / `scaffold_id` / `homology_cluster` / `device_id`）或样本 ID 跨 `train / val / test` 重叠，或时间切分发生未来穿越；
    - 在切分前对全量数据做归一化（`StandardScaler` / `MinMax`）、滤波/ICA 自适应、SMOTE 过采样、缺失值填充或特征选择；
    - 测试集标签参与早停、模型选择、决策阈值标定或超参数搜索；
-   - **Label Shuffle 负控异常通过或检验力不足**（打乱训练标签后测试集 AUROC 明显偏离随机，如 `|mean - 0.5| > 0.15`；注意须做双侧检查并防反向捷径，可用 `eval_controls.py null-check` / `permutation`）；
+   - **未核查选模偏差与反复偷看终考集**：多候选、多种子或选轮次后仅提交优胜者单列预测而不做 `eval_controls.py selection-check` / 嵌套重训回放，或 `final_holdout` 已被反复读取（`selection_audit.holdout_access_count > 1`）仍声称 `L3+`；
+   - **遗漏切分检查维度**：须核对 `seal_split.py` 输出的 `checked_dimensions`、`skipped_checks` 及 `UNCHECKED_POTENTIAL_GROUP_COLS` 告警，确保未启用的分组或时间检查未被误写为“已验证无泄漏”；
+   - **Label Shuffle 负控异常通过或检验力不足**（打乱训练标签后测试集 AUROC 明显偏离随机，如 `|mean - 0.5| > 0.15`；严格门禁使用 `eval_controls.py null-check --strict` 拒绝次数不足与零方差假负控）；
    - **离线校准单窗塌缩未披露**（依赖多窗无标签统计的方法未做 `eval_controls.py collapse-check` 与极简减均值对照）；
    - 利用已知混杂捷径（如设备批次 `device_batch`）在分布反转测试集上崩盘却伪装为有效特征；
    - 物理/仿真实验违反基本守恒律或已知解析退化极限。

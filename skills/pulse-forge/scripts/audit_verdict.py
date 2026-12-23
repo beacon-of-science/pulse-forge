@@ -207,6 +207,39 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
         if not isinstance(lr_list, list) or not all(isinstance(x, str) for x in lr_list):
             errors.append("'lean_reports' must be a list of strings when provided.")
 
+    valid_split_roles = ("dev_regression", "final_holdout", "nested_cv")
+    sel_audit = data.get("selection_audit")
+    repeated_holdout_warn = False
+    if "selection_audit" in data and sel_audit is not None:
+        if not isinstance(sel_audit, dict):
+            errors.append("'selection_audit' must be an object when provided.")
+        else:
+            if "candidate_count" in sel_audit and sel_audit["candidate_count"] is not None:
+                cc = sel_audit["candidate_count"]
+                if type(cc) is not int or cc < 1:
+                    errors.append("'selection_audit.candidate_count' must be a positive integer.")
+            if "selection_method" in sel_audit and sel_audit["selection_method"] is not None:
+                sm = sel_audit["selection_method"]
+                if not isinstance(sm, str) or not sm.strip():
+                    errors.append("'selection_audit.selection_method' must be a non-empty string.")
+            if "evaluation_split_role" in sel_audit and sel_audit["evaluation_split_role"] is not None:
+                esr = sel_audit["evaluation_split_role"]
+                if esr not in valid_split_roles:
+                    errors.append(f"'selection_audit.evaluation_split_role' must be one of {valid_split_roles}.")
+            if "holdout_access_count" in sel_audit and sel_audit["holdout_access_count"] is not None:
+                hac = sel_audit["holdout_access_count"]
+                if type(hac) is not int or hac < 0:
+                    errors.append("'selection_audit.holdout_access_count' must be a non-negative integer.")
+            if "equal_budget_baseline" in sel_audit and sel_audit["equal_budget_baseline"] is not None:
+                if type(sel_audit["equal_budget_baseline"]) is not bool:
+                    errors.append("'selection_audit.equal_budget_baseline' must be a boolean.")
+            if (
+                sel_audit.get("evaluation_split_role") == "final_holdout"
+                and type(sel_audit.get("holdout_access_count")) is int
+                and sel_audit["holdout_access_count"] > 1
+            ):
+                repeated_holdout_warn = True
+
     # Hard consistency invariants
     if light == "GREEN" and seal_verified is False:
         errors.append("INCONSISTENT_GREEN_WITH_UNVERIFIED_SEAL: light='GREEN' requires seal_verified=true.")
@@ -229,6 +262,8 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
     warnings: list[str] = []
     if schema_valid and light == "GREEN" and verified_claim_count == 0:
         warnings.append("GREEN_WITHOUT_VERIFIED_CLAIMS")
+    if schema_valid and repeated_holdout_warn:
+        warnings.append("REPEATED_FINAL_HOLDOUT_ACCESS")
 
     release_ready = bool(
         schema_valid
@@ -1185,6 +1220,20 @@ def _evaluate_closure(
                 stale_reasons,
                 closure_warnings,
             )
+
+        sel_audit = vdata.get("selection_audit")
+        if strict and isinstance(sel_audit, dict):
+            hac = sel_audit.get("holdout_access_count")
+            if (
+                sel_audit.get("evaluation_split_role") == "final_holdout"
+                and type(hac) is int
+                and hac > 1
+                and _LEVEL_RANK.get(vmeta["evidence_level"], 0) >= _LEVEL_RANK["L3"]
+            ):
+                stale_reasons.append(
+                    f"REPEATED_HOLDOUT_ACCESS_EXCEEDS_DECLARED_LEVEL: {vp.name} accessed final_holdout {hac} times; "
+                    "cap evidence_level at L2 or verify on an untouched holdout."
+                )
 
     if stale_reasons:
         return {

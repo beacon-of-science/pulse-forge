@@ -242,6 +242,8 @@ def main(argv: list[str] | None = None) -> int:
                 "exit_code": meta.get("exit_code"),
                 "elapsed_sec": meta.get("elapsed_sec"),
                 "sandbox": meta.get("sandbox", ""),
+                "preflight_seal_check": meta.get("preflight_seal_check") or ("VERIFIED" if meta.get("sealed_manifest") else "SKIPPED"),
+                "postflight_seal_check": meta.get("postflight_seal_check") or ("VERIFIED" if meta.get("sealed_manifest") else "SKIPPED"),
                 "input_tokens": usage["input_tokens"] if usage else None,
                 "output_tokens": usage["output_tokens"] if usage else None,
                 "updated_at_utc": meta.get("updated_at_utc", ""),
@@ -330,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
             backend_label = s.get("backend") or "codex"
             print(
                 f"  - [{role_label} | {backend_label}] {s['tag']} | {s['state']} | exit={s['exit_code']} | "
-                f"elapsed={el} | {tok} | sid={s['session_id'] or '-'}"
+                f"elapsed={el} | {tok} | seal={s['preflight_seal_check']}/{s['postflight_seal_check']} | sid={s['session_id'] or '-'}"
             )
         print(f"Manifests ({len(manifests)}):")
         if not manifests:

@@ -59,12 +59,12 @@ def verify_sealed_oracle(
     sealed_manifest: str,
     sealed_target: str,
     sealed_anchor: str = "",
-) -> None:
+) -> dict[str, Any]:
     if not sealed_manifest:
         if sealed_anchor:
             print(f"[{phase_label}] --sealed-anchor requires --sealed-manifest.", file=sys.stderr)
             sys.exit(3)
-        return
+        return {"status": "SKIPPED", "manifest": None, "anchor": None}
     manifest_path = pathlib.Path(sealed_manifest)
     if not manifest_path.is_file():
         print(f"[{phase_label}] SealedManifest not found: {manifest_path}", file=sys.stderr)
@@ -110,6 +110,11 @@ def verify_sealed_oracle(
         if res.stderr.strip():
             print(res.stderr.strip(), file=sys.stderr)
         sys.exit(3)
+    return {
+        "status": "VERIFIED",
+        "manifest": str(manifest_path.resolve()),
+        "anchor": str(pathlib.Path(sealed_anchor).resolve()) if sealed_anchor else None,
+    }
 
 
 def plan_work_dir(
@@ -342,7 +347,7 @@ def main(argv: list[str] | None = None, *, default_backend: str | None = None) -
     session_meta_path = log_dir / f"session_{args.tag}.json"
 
     scripts_dir = pathlib.Path(__file__).resolve().parent
-    verify_sealed_oracle("PREFLIGHT", scripts_dir, args.sealed_manifest, args.sealed_target, args.sealed_anchor)
+    preflight_seal = verify_sealed_oracle("PREFLIGHT", scripts_dir, args.sealed_manifest, args.sealed_target, args.sealed_anchor)
 
     cmd: list[str] = []
     sandbox_label = args.sandbox
@@ -431,6 +436,15 @@ def main(argv: list[str] | None = None, *, default_backend: str | None = None) -
         "spark_over_prompt_warn": spark_over_prompt,
         "sealed_manifest": str(pathlib.Path(args.sealed_manifest).resolve()) if args.sealed_manifest else None,
         "sealed_anchor": str(pathlib.Path(args.sealed_anchor).resolve()) if args.sealed_anchor else None,
+        "preflight_seal_check": preflight_seal["status"],
+        "postflight_seal_check": "NOT_RUN",
+        "visible_inputs": {
+            "role": args.role,
+            "work_dir": str(work_dir),
+            "crystal_files": [p.name for p in resolved_crystals],
+            "context_files": [pathlib.Path(c).name for c in (args.context_files or [])],
+            "inlined_files": [item["name"] for item in inlined_files_meta],
+        },
         "stream_jsonl": str(stream_path),
         "final_markdown": str(final_path),
         "stderr_log": str(stderr_path),
@@ -467,6 +481,7 @@ def main(argv: list[str] | None = None, *, default_backend: str | None = None) -
         write_session_meta(session_meta_path, meta)
         print(f"PULSEFORGE_{args.role.upper()}_{args.tag}_PID={pid}", flush=True)
         print(f"PULSEFORGE_BACKEND={backend}", flush=True)
+        print(f"PULSEFORGE_SEAL_CHECK={preflight_seal['status']}", flush=True)
         print(f"PULSEFORGE_WORKDIR={work_dir}", flush=True)
 
     def _on_session_id(sid: str) -> None:
@@ -540,7 +555,9 @@ def main(argv: list[str] | None = None, *, default_backend: str | None = None) -
     meta["exit_code"] = exit_code
     write_session_meta(session_meta_path, meta)
 
-    verify_sealed_oracle("POSTFLIGHT", scripts_dir, args.sealed_manifest, args.sealed_target, args.sealed_anchor)
+    postflight_seal = verify_sealed_oracle("POSTFLIGHT", scripts_dir, args.sealed_manifest, args.sealed_target, args.sealed_anchor)
+    meta["postflight_seal_check"] = postflight_seal["status"]
+    write_session_meta(session_meta_path, meta)
 
     if final_path.is_file():
         final_msg = final_path.read_text(encoding="utf-8", errors="replace").strip()
