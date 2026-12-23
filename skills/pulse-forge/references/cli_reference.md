@@ -28,10 +28,11 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_oracle.py" \
   --anchor-file "<MANIFEST_OUT>/oracle_manifest.anchor.json" \
   --set-readonly
 
-# 跨学科多折 GroupKFold / LOSO 与连续时间窗防泄漏切分封印（支持 --time-end-col / --time-source-col / --embargo）
+# 跨学科多折 GroupKFold / LOSO 与连续时间窗防泄漏切分封印（支持 --generalization-target、--time-end-col / --time-source-col / --embargo，并显式列出 checked_dimensions / skipped_checks）
 python3 -B -X utf8 "<SKILL_DIR>/scripts/seal_split.py" \
   seal "<cv_folds.csv>" \
   --out "<MANIFEST_OUT>/cv_manifest.json" \
+  --generalization-target new_subject \
   --fold-col fold --id-col sample_id --group-col subject_id --label-col label \
   --time-col start --time-end-col end --time-source-col recording --embargo 1.0 \
   --anchor-file "<MANIFEST_OUT>/cv_manifest.anchor.json" \
@@ -62,8 +63,11 @@ python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" permutation "<preds.cs
 # 同折配对模型比较（输出合并/折均/同折加权 AUROC 增量、方向冲突、阈值与个体配对得失及多因素消融提醒）
 python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" compare "<cand_preds.csv>" --baseline-file "<base_preds.csv>" --id-col sample_id --group-col subject_id --fold-col fold --changed-factors eda_rate ecg_features
 
-# 管线重训 Label-Shuffle 汇总核验（双侧均值 + 单次最大偏差 + 标准差门禁）
-python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" null-check --scores 0.47 0.52 0.49 0.54 0.48 --max-single-dev 0.25 --max-std 0.15
+# 管线重训 Label-Shuffle 汇总核验（双侧均值 + 单次最大偏差 + 标准差门禁；--strict 强制足量次数并拒绝零方差常数分数）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" null-check --scores 0.47 0.52 0.49 0.54 0.48 --max-single-dev 0.25 --max-std 0.15 --strict
+
+# 多候选选模偏差置换检验（同一批打乱标签比较固定赢家与最大统计量，可加 --fold-col 做折外表级选模回放）
+python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" selection-check "<candidates.csv>" --y-col y_true --score-prefix cand_ --fold-col fold --n-perms 999 --seed 42
 
 # 单窗常数预测塌缩检测
 python3 -B -X utf8 "<SKILL_DIR>/scripts/eval_controls.py" collapse-check --input-file "<preds.csv>" --score-col y_score

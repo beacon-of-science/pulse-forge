@@ -280,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Reproduce QoL_Stress v2 deduplicated results using Python stdlib only.")
     parser.add_argument("--n-refits", type=int, default=200, help="Number of subject-level label-swap refits (default 200; use 2000 for full run).")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--replay-selection", action="store_true", help="Also run nested 5-fold inner candidate selection replay across the 4 feature sets.")
     args = parser.parse_args(argv)
     if args.n_refits < 1:
         print("Error: --n-refits must be >= 1.", file=sys.stderr)
@@ -492,6 +493,25 @@ def main(argv: list[str] | None = None) -> int:
         "split_seal_valid": True,
         "three_table_aligned": True,
     }
+    if args.replay_selection:
+        if str(SCRIPTS_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS_DIR))
+        import eval_controls as _ec  # noqa: E402
+
+        candidates = {
+            "primary": X_primary,
+            "primary_plus_rate": X_primary_plus_rate,
+            "primary_plus_ecg": X_primary_plus_ecg,
+            "multimodal_ecg_eda": X_multi,
+        }
+        sel_res = _ec.replay_nested_selection(
+            candidates,
+            y,
+            [r["subject_id"] for r in rows],
+            folds,
+            lambda cx, cy, cf: oof_logreg(cx, cy, cf, c_val=0.5),
+        )
+        summary["selection_replay"] = sel_res
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 

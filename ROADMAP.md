@@ -84,3 +84,10 @@
 - [x] **多审稿全局否决与最保守证据等级聚合（`audit_verdict.py`）**：`close --tag` 同步核查同轮全局裁决并标注 `closure_scope`，防止局部过滤绕过同轮 `RED` 否决；同轮多份绿灯按最低 `evidence_level` 聚合 `allowed_scope`，不再受 `tag` 字典序影响。
 - [x] **Lean 声明式报告核验与部分覆盖率透明化（`verify_lean.py` / `audit_verdict.py`）**：仅核验裁决声明的 `lean_reports` / `evidence_files` 报告（并检查未声明的同哈希当前失败报告）；拒绝缺失 `target_file_hashes` 的旧版报告顶替重验；输出 `axioms_checked_theorems`、`signature_covered_theorems` 与 `uncovered_signatures`（支持 `--require-full-signature-coverage`）。
 - [x] **精确置换硬边界与参数校验（`eval_controls.py permutation`）**：校验 `alpha`、`exact_limit`、`threshold`、`n_perms`；强制 `--p-mode exact` 超限时返回 `EXACT_UNAVAILABLE` 而不静默回退抽样；保留极小精确 `p_two_sided` 有效数字与分数字符串；禁止显式 Monte Carlo 越过已知精确下界报 `PASS`。
+
+## v2.3.0 — 选模偏差置换、严格负控门禁、显式切分维度与访问审计（已完成）
+
+- [x] **`eval_controls.py null-check --strict`**：参数前置校验，支持 `--strict` 在运行次数不足时返回 `INSUFFICIENT_RUNS`（退出码 `1`），检测并标记零方差重复分数（`ZERO_NULL_VARIANCE` / `DEGENERATE_CONSTANT_NULL_RUNS`）。
+- [x] **`eval_controls.py selection-check` 与 `replay_nested_selection()`**：在同一批打乱标签上同步计算固定赢家 `naive_winner_p` 与全候选最大统计量 `reselect_max_p`，拦截纯噪声多候选筛优假显著（`SELECTION_BIAS_SIGNIFICANCE_LOST`）；支持多文件对齐与 `--fold-col` 折外选模回放，并在 `examples/empirical-qol-stress/reproduce.py` 接入可选 `--replay-selection`。
+- [x] **`seal_split.py` 与 `init_lab.py` 泛化目标及已检/未检维度**：显式输出 `checked_dimensions` 与 `skipped_checks`，对未传 `--group-col` 但表头存在疑似分组列的情况告警（`UNCHECKED_POTENTIAL_GROUP_COLS`）；支持 `--generalization-target` 并在 `init_lab.py` 生成 `lab_metadata.json`（不传时保持既有 `root_hash` 不变）。
+- [x] **会话封印状态与 `selection_audit` 结项守卫**：`invoke_research.py` 与 `pulse_status.py` 显式记录 `preflight_seal_check`、`postflight_seal_check`（`VERIFIED`/`SKIPPED`/`NOT_RUN`）及 `visible_inputs`；`audit_verdict.py` 支持可选 `selection_audit`，严格结项拦截多次访问 `final_holdout` 却申报 `L3+` 的裁决。

@@ -39,6 +39,31 @@ if _SCRIPTS_DIR not in sys.path:
 import _anchor  # noqa: E402
 
 SCHEMA_VERSION = "pulse-forge.split-seal.v1"
+VALID_GENERALIZATION_TARGETS = (
+    "",
+    "within_subject_windows",
+    "new_subject",
+    "new_group",
+    "new_device",
+    "future_time",
+    "iid_sample",
+)
+POTENTIAL_GROUP_COLS = {
+    "subject_id",
+    "subject",
+    "patient_id",
+    "patient",
+    "participant_id",
+    "user_id",
+    "speaker_id",
+    "scaffold_id",
+    "cluster_id",
+    "homology_cluster",
+    "device_id",
+    "site_id",
+    "recording_id",
+    "session_id",
+}
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -733,6 +758,7 @@ def dispatch_validate(
     train_name: str = "train",
     val_name: str = "val",
     test_name: str = "test",
+    generalization_target: str = "",
 ) -> tuple[list[str], dict[str, Any]]:
     if not fold_col:
         errors, stats = validate_splits(
@@ -753,42 +779,100 @@ def dispatch_validate(
         if stats:
             stats.setdefault("cv_mode", "single_split")
             stats.setdefault("fold_stats", {})
-        return errors, stats
-
-    valid_names = {train_name, val_name, test_name}
-    is_explicit = split_col in columns and any(
-        str(r.get(split_col, "")).strip() in valid_names for r in rows
-    )
-    if is_explicit:
-        return validate_explicit_folds(
-            rows=rows,
-            columns=columns,
-            fold_col=fold_col,
-            split_col=split_col,
-            id_col=id_col,
-            group_col=group_col,
-            time_col=time_col,
-            time_end_col=time_end_col,
-            time_source_col=time_source_col,
-            embargo=embargo,
-            label_col=label_col,
-            train_name=train_name,
-            val_name=val_name,
-            test_name=test_name,
+    else:
+        valid_names = {train_name, val_name, test_name}
+        is_explicit = split_col in columns and any(
+            str(r.get(split_col, "")).strip() in valid_names for r in rows
         )
-    return validate_fold_assignment(
-        rows=rows,
-        columns=columns,
-        fold_col=fold_col,
-        id_col=id_col,
-        group_col=group_col,
-        time_col=time_col,
-        time_end_col=time_end_col,
-        time_source_col=time_source_col,
-        embargo=embargo,
-        label_col=label_col,
-        ordered_folds=ordered_folds,
-    )
+        if is_explicit:
+            errors, stats = validate_explicit_folds(
+                rows=rows,
+                columns=columns,
+                fold_col=fold_col,
+                split_col=split_col,
+                id_col=id_col,
+                group_col=group_col,
+                time_col=time_col,
+                time_end_col=time_end_col,
+                time_source_col=time_source_col,
+                embargo=embargo,
+                label_col=label_col,
+                train_name=train_name,
+                val_name=val_name,
+                test_name=test_name,
+            )
+        else:
+            errors, stats = validate_fold_assignment(
+                rows=rows,
+                columns=columns,
+                fold_col=fold_col,
+                id_col=id_col,
+                group_col=group_col,
+                time_col=time_col,
+                time_end_col=time_end_col,
+                time_source_col=time_source_col,
+                embargo=embargo,
+                label_col=label_col,
+                ordered_folds=ordered_folds,
+            )
+
+    if generalization_target in ("new_subject", "new_group", "new_device") and not group_col:
+        errors.append(
+            f"MISSING_GROUP_COL_FOR_TARGET: --generalization-target={generalization_target} requires --group-col."
+        )
+    if generalization_target == "future_time" and not time_col:
+        errors.append(
+            "MISSING_TIME_COL_FOR_TARGET: --generalization-target=future_time requires --time-col."
+        )
+    cv_mode = stats.get("cv_mode", "single_split") if stats else ("fold_assignment" if fold_col else "single_split")
+    if generalization_target == "future_time" and fold_col and not ordered_folds and cv_mode == "fold_assignment":
+        errors.append(
+            "MISSING_ORDERED_FOLDS_FOR_TARGET: --generalization-target=future_time with fold_assignment requires --ordered-folds."
+        )
+
+    checked_dimensions: list[str] = ["split_partition"]
+    skipped_checks: list[str] = []
+    if id_col:
+        checked_dimensions.append("sample_id_disjointness")
+    else:
+        skipped_checks.append("sample_id_disjointness")
+    if group_col:
+        checked_dimensions.append("group_disjointness")
+    else:
+        skipped_checks.append("group_disjointness")
+    if time_col:
+        if not fold_col or cv_mode == "explicit_folds" or ordered_folds:
+            checked_dimensions.append("time_order")
+        else:
+            skipped_checks.append("time_order")
+        if time_end_col:
+            checked_dimensions.append("time_interval_overlap")
+        else:
+            skipped_checks.append("time_interval_overlap")
+        if embargo > 0.0:
+            checked_dimensions.append("embargo_gap")
+    else:
+        skipped_checks.append("time_order")
+        skipped_checks.append("time_interval_overlap")
+    if label_col:
+        checked_dimensions.append("label_distribution")
+    else:
+        skipped_checks.append("label_distribution")
+
+    if stats:
+        warnings = list(stats.get("warnings", []))
+        if not group_col and generalization_target not in ("within_subject_windows", "iid_sample"):
+            suspect = [c for c in columns if c.strip().lower() in POTENTIAL_GROUP_COLS]
+            if suspect:
+                warnings.append(
+                    f"UNCHECKED_POTENTIAL_GROUP_COLS: column(s) {suspect} present in table while --group-col was omitted."
+                )
+        stats["warnings"] = warnings
+        stats["generalization_target"] = generalization_target or None
+        stats["checked_dimensions"] = checked_dimensions
+        stats["skipped_checks"] = skipped_checks
+
+    return errors, stats
 
 
 def cmd_seal(args: argparse.Namespace) -> int:
@@ -815,6 +899,7 @@ def cmd_seal(args: argparse.Namespace) -> int:
         train_name=args.train_name,
         val_name=args.val_name,
         test_name=args.test_name,
+        generalization_target=args.generalization_target,
     )
     if errors:
         print(json.dumps({"status": "FAIL", "target_file": str(target), "errors": errors}, ensure_ascii=False), file=sys.stderr)
@@ -841,6 +926,8 @@ def cmd_seal(args: argparse.Namespace) -> int:
         config["time_source_col"] = args.time_source_col
     if float(args.embargo) > 0.0:
         config["embargo"] = float(args.embargo)
+    if args.generalization_target:
+        config["generalization_target"] = args.generalization_target
     file_bytes = target.stat().st_size
     file_sha = sha256_file(target)
     root_hash = _anchor.compute_split_root_hash(file_sha, file_bytes, config)
@@ -924,8 +1011,13 @@ def cmd_seal(args: argparse.Namespace) -> int:
         "row_count": manifest["row_count"],
         "split_counts": manifest.get("split_counts", {}),
         "group_counts": manifest.get("group_counts", {}),
+        "generalization_target": manifest.get("generalization_target"),
+        "checked_dimensions": manifest.get("checked_dimensions", []),
+        "skipped_checks": manifest.get("skipped_checks", []),
         "readonly_applied": manifest["readonly_applied"],
     }
+    if manifest.get("warnings"):
+        summary["warnings"] = manifest["warnings"]
     if git_anchor is not None:
         summary["git_anchor"] = git_anchor
     if anchor_file_out is not None:
@@ -933,8 +1025,6 @@ def cmd_seal(args: argparse.Namespace) -> int:
     if manifest.get("cv_mode") != "single_split":
         summary["fold_count"] = manifest.get("fold_count", 0)
         summary["fold_counts"] = manifest.get("fold_counts", {})
-        if manifest.get("warnings"):
-            summary["warnings"] = manifest["warnings"]
     print(json.dumps(summary, ensure_ascii=False))
     return 0
 
@@ -983,7 +1073,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         errors.extend(anchor_errors)
 
     rows, columns = load_records(target)
-    leak_errors, _ = dispatch_validate(
+    leak_errors, leak_stats = dispatch_validate(
         rows=rows,
         columns=columns,
         split_col=cfg.get("split_col", "split"),
@@ -999,11 +1089,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
         train_name=cfg.get("train_name", "train"),
         val_name=cfg.get("val_name", "val"),
         test_name=cfg.get("test_name", "test"),
+        generalization_target=cfg.get("generalization_target", ""),
     )
     errors.extend(leak_errors)
 
     ok = len(errors) == 0
-    report = {
+    report: dict[str, Any] = {
         "status": "PASS" if ok else "FAIL",
         "schema": SCHEMA_VERSION,
         "cv_mode": manifest.get("cv_mode", "single_split"),
@@ -1012,10 +1103,15 @@ def cmd_verify(args: argparse.Namespace) -> int:
         "root_hash": computed_root_hash,
         "bytes": actual_bytes,
         "sha256": actual_sha,
+        "generalization_target": leak_stats.get("generalization_target") if leak_stats else (cfg.get("generalization_target") or None),
+        "checked_dimensions": leak_stats.get("checked_dimensions", []) if leak_stats else [],
+        "skipped_checks": leak_stats.get("skipped_checks", []) if leak_stats else [],
         "anchor_verified": anchor_verified,
         "anchor_errors": anchor_errors,
         "errors": errors,
     }
+    if leak_stats and leak_stats.get("warnings"):
+        report["warnings"] = leak_stats["warnings"]
     print(json.dumps(report, ensure_ascii=False), file=(sys.stdout if ok else sys.stderr))
     return 0 if ok else 1
 
@@ -1037,6 +1133,12 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--time-source-col", default="", help="Optional recording/session column; checks time order and overlap independently per source.")
     ps.add_argument("--embargo", type=float, default=0.0, help="Optional minimum non-negative gap required between adjacent splits or overlapping folds.")
     ps.add_argument("--label-col", default="", help="Optional target label column for distribution recording.")
+    ps.add_argument(
+        "--generalization-target",
+        choices=VALID_GENERALIZATION_TARGETS,
+        default="",
+        help="Optional declared generalization target; enforces required group/time checks for new_subject/new_group/new_device/future_time.",
+    )
     ps.add_argument("--train-name", default="train")
     ps.add_argument("--val-name", default="val")
     ps.add_argument("--test-name", default="test")

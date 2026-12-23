@@ -11,8 +11,20 @@ Zero third-party dependencies (Python 3.10+ stdlib only).
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import json
 import pathlib
 import sys
+
+VALID_GENERALIZATION_TARGETS = (
+    "",
+    "within_subject_windows",
+    "new_subject",
+    "new_group",
+    "new_device",
+    "future_time",
+    "iid_sample",
+)
 
 FORMAL_TEMPLATE = """# {title}
 
@@ -39,8 +51,10 @@ State the concrete scientific or modeling question and falsifiable hypothesis.
 ## 2. Data / Simulation Protocol and Leakage Boundaries
 
 - **Modality / Domain**: (e.g., EEG/ECG/imaging, molecular scaffolds, sequences, time series, simulation)
+- **Generalization Target**: {gen_target_line}
 - **Sample Count & Class Balance**:
 - **Anti-Leakage Split Key**: (e.g., `--group-col subject_id` / `scaffold_id` / `cluster_id` / `--time-col timestamp`)
+- **Candidate Search & Holdout Access Plan**: (declare total candidate models/seeds, inner selection rule, and separate dev/regression split from one-shot final holdout)
 - **Primary Evaluation Metrics**: (avoid Accuracy-only on imbalanced data; include group-wise or calibration metrics)
 - **Negative Controls**: (e.g., Label Shuffle, confounder-only baseline, physical conservation law / analytical limit)
 
@@ -59,24 +73,51 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("lab_dir", help="Target lab directory path.")
     parser.add_argument("--track", required=True, choices=("formal", "empirical"))
     parser.add_argument("--title", default="", help="Optional title for CRYSTAL_stage0.md.")
+    parser.add_argument(
+        "--generalization-target",
+        choices=VALID_GENERALIZATION_TARGETS,
+        default="",
+        help="Optional declared generalization target recorded in lab_metadata.json and CRYSTAL_stage0.md.",
+    )
     args = parser.parse_args(argv)
 
     lab_dir = pathlib.Path(args.lab_dir).resolve()
     for sub in ("sealed_oracle", "manifests", "stage1_solver"):
         (lab_dir / sub).mkdir(parents=True, exist_ok=True)
 
+    default_title = (
+        "Crystal Problem Specification (Formal Track)"
+        if args.track == "formal"
+        else "Crystal Problem Specification (Empirical Track)"
+    )
+    eff_title = args.title or default_title
+
     crystal_path = lab_dir / "CRYSTAL_stage0.md"
     if crystal_path.exists():
         print(f"SKIP: {crystal_path} already exists (leaving untouched).")
     else:
-        default_title = (
-            "Crystal Problem Specification (Formal Track)"
-            if args.track == "formal"
-            else "Crystal Problem Specification (Empirical Track)"
+        gen_target_line = (
+            args.generalization_target
+            if args.generalization_target
+            else "(choose: within_subject_windows / new_subject / new_group / new_device / future_time / iid_sample)"
         )
-        tmpl = FORMAL_TEMPLATE if args.track == "formal" else EMPIRICAL_TEMPLATE
-        crystal_path.write_text(tmpl.format(title=args.title or default_title), encoding="utf-8")
+        if args.track == "formal":
+            body = FORMAL_TEMPLATE.format(title=eff_title)
+        else:
+            body = EMPIRICAL_TEMPLATE.format(title=eff_title, gen_target_line=gen_target_line)
+        crystal_path.write_text(body, encoding="utf-8")
         print(f"CREATED: {crystal_path}")
+
+    meta_path = lab_dir / "lab_metadata.json"
+    if not meta_path.exists():
+        meta = {
+            "schema": "pulse-forge.lab-meta.v1",
+            "track": args.track,
+            "title": eff_title,
+            "generalization_target": args.generalization_target or None,
+            "created_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        }
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     print(f"LAB_READY: {lab_dir} (track={args.track})")
     return 0

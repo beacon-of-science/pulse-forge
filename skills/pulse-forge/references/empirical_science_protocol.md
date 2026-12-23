@@ -45,3 +45,14 @@
    - **预测塌缩与极简基线检查**：若采用被试内无标签标准化等依赖多窗统计的变换，须补充“仅减均值”最小对照及 `eval_controls.py collapse-check`（如单窗推理是否退化为常数预测）。
 4. **过外部只读考卷**：实测运行 `sealed_oracle/eval_oracle.py` 并通过 `seal_oracle.py` / `seal_split.py` 前后双重核验。
 5. **交由独立 `auditor`（建议用异构 `--backend` 跨模型互审）按 [auditor_empirical_rubric.md](./auditor_empirical_rubric.md) 审计**，亮绿灯才算实验结论成立。
+
+---
+
+## 3. 候选搜索预算登记与选模偏差核验
+
+当实验涉及多组模型、特征子集、随机种子或训练轮次筛选时，必须把选模过程纳入审计范围：
+
+1. **声明泛化目标与检查范围**：使用 `init_lab.py --track empirical --generalization-target <target>` 与 `seal_split.py seal ... --generalization-target <target>` 显式登记目标（`within_subject_windows`、`new_subject`、`new_group`、`new_device`、`future_time` 或 `iid_sample`），核对 `checked_dimensions` 与 `skipped_checks`，避免把未启用的分组或时间检查误读为已通过。
+2. **登记完整搜索空间与预算**：在裁决单的 `selection_audit` 中记录 `candidate_count`（含弃用候选、种子和轮次筛选次数）、`selection_method`、`evaluation_split_role`（`dev_regression` / `final_holdout` / `nested_cv`）、`holdout_access_count` 与 `equal_budget_baseline`；对比基线与新方法时须对齐调参预算，避免只把精调优胜者与单次弱基线对比。
+3. **强制负控次数与选模置换校验**：自动化闸门调用 `eval_controls.py null-check --strict`（次数不足返 `INSUFFICIENT_RUNS`，零方差常数分数返 `FAIL`）；多候选预测表运行 `eval_controls.py selection-check`（在同一批打乱标签上比较固定赢家 `naive_winner_p` 与重选最大统计量 `reselect_max_p`，传 `--fold-col` 可附加折外选模回放）；完整重训回放可调用 `eval_controls.py` 中的 `replay_nested_selection()`（示例见 `examples/empirical-qol-stress/reproduce.py --replay-selection`）。
+4. **终考集访问次数封顶**：若 `final_holdout` 被反复读取用于迭代调优（`holdout_access_count > 1`），应将其降级为 `dev_regression` 或在 `audit_verdict.py close --strict` 下将证据等级封顶在 `L2`。
