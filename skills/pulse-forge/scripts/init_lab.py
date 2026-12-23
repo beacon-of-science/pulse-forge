@@ -81,7 +81,47 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.track == "formal" and args.generalization_target:
+        print(
+            "CONFLICT: --generalization-target is only applicable to '--track empirical', not '--track formal'.",
+            file=sys.stderr,
+        )
+        return 1
+
     lab_dir = pathlib.Path(args.lab_dir).resolve()
+    meta_path = lab_dir / "lab_metadata.json"
+    if meta_path.is_file():
+        try:
+            existing_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"ERROR: Existing lab_metadata.json is unreadable ({meta_path}): {exc}", file=sys.stderr)
+            return 1
+        if isinstance(existing_meta, dict):
+            prev_track = existing_meta.get("track")
+            if prev_track and prev_track != args.track:
+                print(
+                    f"CONFLICT: Lab already initialized with track='{prev_track}' (requested '{args.track}'). "
+                    "Leaving existing files untouched.",
+                    file=sys.stderr,
+                )
+                return 1
+            prev_target = existing_meta.get("generalization_target") or ""
+            req_target = args.generalization_target or ""
+            if req_target and prev_target and req_target != prev_target:
+                print(
+                    f"CONFLICT: Lab already initialized with generalization_target='{prev_target}' "
+                    f"(requested '{req_target}'). Leaving existing files untouched.",
+                    file=sys.stderr,
+                )
+                return 1
+            if req_target and not prev_target:
+                print(
+                    f"CONFLICT: Lab already initialized without generalization_target "
+                    f"(requested '{req_target}'). Leaving existing files untouched.",
+                    file=sys.stderr,
+                )
+                return 1
+
     for sub in ("sealed_oracle", "manifests", "stage1_solver"):
         (lab_dir / sub).mkdir(parents=True, exist_ok=True)
 
@@ -108,7 +148,6 @@ def main(argv: list[str] | None = None) -> int:
         crystal_path.write_text(body, encoding="utf-8")
         print(f"CREATED: {crystal_path}")
 
-    meta_path = lab_dir / "lab_metadata.json"
     if not meta_path.exists():
         meta = {
             "schema": "pulse-forge.lab-meta.v1",

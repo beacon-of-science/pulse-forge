@@ -36,6 +36,93 @@ BINARY_INLINE_SUFFIXES = {
     ".pdf", ".zip", ".gz", ".tar", ".png", ".jpg", ".jpeg", ".gif", ".webp",
     ".npy", ".npz", ".pt", ".pth", ".onnx", ".exe", ".dll", ".so", ".dylib",
 }
+_ATTACHED_FILE_RE = re.compile(r"^=== ATTACHED CONTEXT FILE:\s*(.+?)\s*\(\d+ bytes\) ===$", re.MULTILINE)
+
+
+def inspect_openai_compat_history(log_dir: pathlib.Path, session_id: str) -> dict[str, Any]:
+    """Inspect persisted metadata, transcript, and session files for an openai-compat session."""
+    sid = session_id.strip()
+    history_path = log_dir / f"history_{sid}.json"
+    meta_path = log_dir / f"history_{sid}.meta.json"
+    info: dict[str, Any] = {
+        "exists": history_path.is_file() or meta_path.is_file(),
+        "origin_api_base": "",
+        "last_api_base": "",
+        "models": [],
+        "inlined_files": [],
+        "inlined_file_names": [],
+    }
+    if not sid:
+        return info
+
+    names_seen: list[str] = []
+    files_meta: list[dict[str, Any]] = []
+    models_seen: list[str] = []
+
+    def _add_name(nm: str) -> None:
+        if nm and nm not in names_seen:
+            names_seen.append(nm)
+
+    if meta_path.is_file():
+        try:
+            md = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            md = {}
+        if isinstance(md, dict):
+            info["origin_api_base"] = str(md.get("origin_api_base") or "").rstrip("/")
+            info["last_api_base"] = str(md.get("last_api_base") or info["origin_api_base"]).rstrip("/")
+            for m in md.get("models") or []:
+                if isinstance(m, str) and m and m not in models_seen:
+                    models_seen.append(m)
+            for item in md.get("inlined_files") or []:
+                if isinstance(item, dict) and item.get("name"):
+                    files_meta.append(item)
+                    _add_name(str(item["name"]))
+                elif isinstance(item, str) and item:
+                    _add_name(item)
+
+    if history_path.is_file():
+        try:
+            msgs = json.loads(history_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            msgs = []
+        if isinstance(msgs, list):
+            for msg in msgs:
+                if isinstance(msg, dict) and msg.get("role") == "user" and isinstance(msg.get("content"), str):
+                    for match in _ATTACHED_FILE_RE.finditer(msg["content"]):
+                        _add_name(match.group(1).strip())
+
+    if log_dir.is_dir():
+        for sp in sorted(log_dir.glob("session_*.json")):
+            try:
+                sd = json.loads(sp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(sd, dict) or sd.get("session_id") != sid:
+                continue
+            if sd.get("backend") != "openai-compat":
+                continue
+            info["exists"] = True
+            ab = str(sd.get("api_base") or "").rstrip("/")
+            if ab:
+                if not info["origin_api_base"]:
+                    info["origin_api_base"] = ab
+                if not info["last_api_base"]:
+                    info["last_api_base"] = ab
+            mdl = str(sd.get("model") or "")
+            if mdl and mdl != "<config.toml default>" and mdl not in models_seen:
+                models_seen.append(mdl)
+            for item in sd.get("inlined_files") or []:
+                if isinstance(item, dict) and item.get("name"):
+                    nm = str(item["name"])
+                    if nm not in {f.get("name") for f in files_meta}:
+                        files_meta.append(item)
+                    _add_name(nm)
+
+    info["models"] = models_seen
+    info["inlined_files"] = files_meta
+    info["inlined_file_names"] = names_seen
+    return info
 
 
 def prepare_openai_compat_inline_context(
@@ -577,9 +664,17 @@ def run_openai_compat_backend(
     max_minutes: float,
     on_start: Callable[[int], None],
     on_session_id: Callable[[str], None],
+    inlined_files_meta: list[dict[str, Any]] | None = None,
 ) -> tuple[int, str | None, float]:
     session_id = resume_session_id.strip() if is_resume and resume_session_id.strip() else str(uuid.uuid4())
     history_path = log_dir / f"history_{session_id}.json"
+    history_meta_path = log_dir / f"history_{session_id}.meta.json"
+    prev_meta = inspect_openai_compat_history(log_dir, session_id) if is_resume else {
+        "origin_api_base": "",
+        "last_api_base": "",
+        "models": [],
+        "inlined_files": [],
+    }
 
     messages: list[dict[str, str]] = []
     if history_path.is_file():
@@ -662,6 +757,31 @@ def run_openai_compat_backend(
     usage = _extract_usage(resp_obj) or {"input_tokens": 0, "output_tokens": 0}
     messages.append({"role": "assistant", "content": assistant_text})
     history_path.write_text(json.dumps(messages, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    # Persist endpoint, model, and cumulative inlined-file lineage for future resume checks.
+    norm_base = api_base.rstrip("/")
+    origin_base = str(prev_meta.get("origin_api_base") or norm_base).rstrip("/")
+    merged_models: list[str] = list(prev_meta.get("models") or [])
+    if model and model not in merged_models:
+        merged_models.append(model)
+    merged_files: list[dict[str, Any]] = []
+    seen_file_keys: set[tuple[str, str]] = set()
+    for item in list(prev_meta.get("inlined_files") or []) + list(inlined_files_meta or []):
+        if isinstance(item, dict) and item.get("name"):
+            fk = (str(item.get("name")), str(item.get("sha256", "")))
+            if fk not in seen_file_keys:
+                seen_file_keys.add(fk)
+                merged_files.append(dict(item))
+    history_meta_obj = {
+        "session_id": session_id,
+        "origin_api_base": origin_base,
+        "last_api_base": norm_base,
+        "models": merged_models,
+        "inlined_files": merged_files,
+        "updated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    history_meta_path.write_text(json.dumps(history_meta_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
     final_path.write_text(assistant_text.strip() + "\n", encoding="utf-8")
 
     with stream_path.open("a", encoding="utf-8") as stream_fh:

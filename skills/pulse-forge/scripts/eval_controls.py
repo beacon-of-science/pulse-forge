@@ -45,6 +45,14 @@ def _cell_str(row: dict[str, Any], col: str) -> str:
     return str(val).strip()
 
 
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """Emit a single JSON error object on stderr instead of plain argparse text."""
+
+    def error(self, message: str) -> None:
+        print(json.dumps({"status": "FAIL", "error": f"INVALID_ARGUMENTS: {message}"}, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(2)
+
+
 def load_records(path: pathlib.Path) -> tuple[list[dict[str, Any]], list[str]]:
     suffix = path.suffix.lower()
     if suffix == ".json":
@@ -63,11 +71,30 @@ def load_records(path: pathlib.Path) -> tuple[list[dict[str, Any]], list[str]]:
 
     delimiter = "\t" if suffix == ".tsv" else ","
     with path.open("r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f, delimiter=delimiter)
-        if not reader.fieldnames:
+        reader = csv.reader(f, delimiter=delimiter)
+        try:
+            header = next(reader)
+        except StopIteration:
+            raise ValueError(f"Input file has no header row: {path}") from None
+        if not header:
             raise ValueError(f"Input file has no header row: {path}")
-        rows = list(reader)
-        return rows, list(reader.fieldnames)
+        if any(not h.strip() for h in header):
+            raise ValueError(f"DUPLICATE_OR_EMPTY_HEADER: empty column name in {path.name}.")
+        if len(set(header)) != len(header):
+            seen_h: set[str] = set()
+            dups = [h for h in header if (h in seen_h or seen_h.add(h))]
+            raise ValueError(f"DUPLICATE_OR_EMPTY_HEADER: duplicate column name(s) {sorted(set(dups))} in {path.name}.")
+        rows: list[dict[str, Any]] = []
+        expected_len = len(header)
+        for line_no, vals in enumerate(reader, start=2):
+            if not vals and expected_len > 0:
+                continue
+            if len(vals) != expected_len:
+                raise ValueError(
+                    f"MALFORMED_CSV_ROW: {path.name} row {line_no} has {len(vals)} column(s), expected {expected_len}."
+                )
+            rows.append(dict(zip(header, vals)))
+        return rows, header
 
 
 def parse_binary_label(raw: Any) -> int:
@@ -145,9 +172,13 @@ def quantile_linear(sorted_vals: list[float], q: float) -> float:
 
 
 def mean_std(vals: list[float]) -> tuple[float, float]:
-    m = sum(vals) / len(vals)
-    var = sum((x - m) ** 2 for x in vals) / len(vals)
-    return m, math.sqrt(var)
+    m = math.fsum(vals) / len(vals)
+    diffs = [abs(x - m) for x in vals]
+    scale = max(diffs, default=0.0)
+    if scale == 0.0:
+        return m, 0.0
+    var_scaled = math.fsum((d / scale) ** 2 for d in diffs) / len(vals)
+    return m, scale * math.sqrt(var_scaled)
 
 
 def _permute_labels(
@@ -1253,6 +1284,64 @@ def _within_fold_pair_weighted_auroc(y_true: list[int], folds: list[Any], scores
     return num / den
 
 
+def _exact_auroc_fraction(y_true: list[int], scores: list[float]) -> Fraction:
+    """Exact tie-aware Mann-Whitney AUROC as Fraction (eliminates floating-point tie bias)."""
+    n = len(y_true)
+    n_pos = sum(1 for y in y_true if y == 1)
+    n_neg = n - n_pos
+    if n_pos == 0 or n_neg == 0:
+        raise ValueError("AUROC requires both class 0 and class 1 to be present.")
+    ranks = _ranks2(scores)
+    r_sum2 = sum(r for r, y in zip(ranks, y_true) if y == 1)
+    u2 = r_sum2 - n_pos * (n_pos + 1)
+    return Fraction(u2, 2 * n_pos * n_neg)
+
+
+def _select_winner_exact(
+    y_true: list[int],
+    cand_scores: list[list[float]],
+    tail: str,
+) -> tuple[int, list[Fraction], list[float]]:
+    """Select winning candidate index using exact Fraction objective; ties break by earliest index."""
+    half = Fraction(1, 2)
+    aucs_frac = [_exact_auroc_fraction(y_true, sc) for sc in cand_scores]
+    if tail == "right":
+        objs = aucs_frac
+    else:
+        objs = [abs(af - half) for af in aucs_frac]
+    best_obj = max(objs)
+    winner_idx = next(idx for idx, obj in enumerate(objs) if obj == best_obj)
+    return winner_idx, objs, [float(af) for af in aucs_frac]
+
+
+def _normalize_id_token(raw: Any, label: str) -> str:
+    if raw is None or isinstance(raw, bool):
+        raise ValueError(f"EMPTY_OR_INVALID_{label}: {label} cannot be null or boolean.")
+    if isinstance(raw, float) and not math.isfinite(raw):
+        raise ValueError(f"NONFINITE_{label}: {label} cannot be NaN or Inf.")
+    s = str(raw).strip()
+    if not s:
+        raise ValueError(f"EMPTY_OR_INVALID_{label}: {label} cannot be empty.")
+    return s
+
+
+def _normalize_score_list(raw_scores: Any, expected_len: int, err_prefix: str) -> list[float]:
+    if not isinstance(raw_scores, (list, tuple)) or len(raw_scores) != expected_len:
+        raise ValueError(f"{err_prefix}: returned invalid length.")
+    out: list[float] = []
+    for v in raw_scores:
+        if v is None or isinstance(v, bool):
+            raise ValueError(f"{err_prefix}: score cannot be null or boolean.")
+        try:
+            fv = float(v)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{err_prefix}: non-numeric score '{v}'.") from exc
+        if not math.isfinite(fv):
+            raise ValueError(f"{err_prefix}: non-finite score '{v}'.")
+        out.append(fv)
+    return out
+
+
 def replay_nested_selection(
     candidates: dict[str, list[Any]],
     y_true: list[int],
@@ -1261,61 +1350,84 @@ def replay_nested_selection(
     oof_fn: Any,
 ) -> dict[str, dict[str, Any]]:
     """Replay strict inner-fold candidate selection without exposing outer-fold rows or labels."""
+    if not isinstance(candidates, dict) or len(candidates) < 2:
+        raise ValueError("INVALID_CANDIDATES: provide a mapping of >= 2 candidates aligned with y_true.")
     if not y_true or len(y_true) != len(groups) or len(y_true) != len(folds):
         raise ValueError("INVALID_ALIGNMENT: y_true, groups, and folds must be non-empty and equal length.")
-    if set(y_true) != {0, 1}:
-        raise ValueError("INVALID_LABELS: y_true must contain both classes 0 and 1.")
-    group_to_fold: dict[Any, Any] = {}
-    for g, fk in zip(groups, folds):
-        if g is None or fk is None or str(g).strip() == "" or str(fk).strip() == "":
-            raise ValueError("EMPTY_GROUP_OR_FOLD: groups and folds must be non-empty.")
+    if any(isinstance(v, bool) or v not in (0, 1) for v in y_true):
+        raise ValueError("INVALID_LABELS: y_true must contain only integer 0/1 values (no booleans).")
+    norm_y = [int(v) for v in y_true]
+    if set(norm_y) != {0, 1}:
+        raise ValueError("INVALID_LABELS: y_true must contain both class 0 and class 1.")
+
+    norm_groups = [_normalize_id_token(g, "GROUP") for g in groups]
+    norm_folds = [_normalize_id_token(fk, "FOLD") for fk in folds]
+    group_to_fold: dict[str, str] = {}
+    for g, fk in zip(norm_groups, norm_folds):
         if group_to_fold.setdefault(g, fk) != fk:
             raise ValueError(f"GROUP_LEAKAGE: group '{g}' spans multiple folds.")
-    parts = sorted(set(folds), key=lambda x: str(x))
+
+    parts = sorted(set(norm_folds))
     if len(parts) < 3:
         raise ValueError("INSUFFICIENT_FOLDS: nested selection replay requires at least 3 distinct folds.")
-    if len(candidates) < 2 or any(len(seq) != len(y_true) for seq in candidates.values()):
-        raise ValueError("INVALID_CANDIDATES: provide >= 2 candidates aligned with y_true.")
+
+    names: list[str] = []
+    seen_names: set[str] = set()
+    for raw_name, seq in candidates.items():
+        if not isinstance(raw_name, str) or not raw_name.strip() or "," in raw_name:
+            raise ValueError(f"INVALID_CANDIDATE_NAME: '{raw_name}' must be non-empty and must not contain commas.")
+        cname = raw_name.strip()
+        if cname in seen_names:
+            raise ValueError(f"INVALID_CANDIDATE_NAME: duplicate candidate name '{cname}'.")
+        seen_names.add(cname)
+        if not isinstance(seq, (list, tuple)) or len(seq) != len(norm_y):
+            raise ValueError(f"INVALID_CANDIDATES: candidate '{cname}' length does not match y_true.")
+        names.append(cname)
+
     for fk in parts:
-        if {y_true[i] for i, pf in enumerate(folds) if pf == fk} != {0, 1}:
+        if {norm_y[i] for i, pf in enumerate(norm_folds) if pf == fk} != {0, 1}:
             raise ValueError(f"SINGLE_CLASS_FOLD: fold '{fk}' must contain both classes 0 and 1.")
 
-    names = list(candidates.keys())
     modes = ("pooled", "same")
     decisions: dict[str, list[str]] = {m: [] for m in modes}
 
-    def _metrics(ys: list[int], fs: list[Any], zs: list[float]) -> dict[str, float]:
-        if len(zs) != len(ys) or not all(math.isfinite(float(v)) for v in zs):
-            raise ValueError("INVALID_OOF_SCORES: oof_fn returned invalid length or non-finite values.")
+    def _metrics(ys: list[int], fs: list[str], raw_zs: Any) -> dict[str, float]:
+        zf = _normalize_score_list(raw_zs, len(ys), "INVALID_OOF_SCORES")
         return {
-            "pooled": compute_auroc(ys, zs),
-            "same": _within_fold_pair_weighted_auroc(ys, fs, zs),
+            "pooled": compute_auroc(ys, zf),
+            "same": _within_fold_pair_weighted_auroc(ys, fs, zf),
         }
 
     def _choose(metric_map: dict[str, dict[str, float]], key: str) -> str:
         mx = max(v[key] for v in metric_map.values())
         return next(name for name in names if mx - metric_map[name][key] <= 1e-12)
 
+    raw_cand_list = list(candidates.values())
+    cand_by_name = dict(zip(names, raw_cand_list))
+
     # Inner selection never accesses outer-fold rows or labels.
     for part in parts:
-        fit = [i for i in range(len(y_true)) if folds[i] != part]
-        fit_y = [y_true[i] for i in fit]
-        fit_f = [folds[i] for i in fit]
+        fit = [i for i in range(len(norm_y)) if norm_folds[i] != part]
+        fit_y = [norm_y[i] for i in fit]
+        fit_f = [norm_folds[i] for i in fit]
         inner: dict[str, dict[str, float]] = {}
         for name in names:
-            cand_seq = candidates[name]
+            cand_seq = cand_by_name[name]
             s_in = oof_fn([cand_seq[i] for i in fit], fit_y, fit_f)
             inner[name] = _metrics(fit_y, fit_f, s_in)
         for m in modes:
             decisions[m].append(_choose(inner, m))
 
-    outer_scores = {name: oof_fn(candidates[name], y_true, folds) for name in names}
-    outer_metrics = {name: _metrics(y_true, folds, outer_scores[name]) for name in names}
+    outer_scores: dict[str, list[float]] = {
+        name: _normalize_score_list(oof_fn(cand_by_name[name], norm_y, norm_folds), len(norm_y), "INVALID_OOF_SCORES")
+        for name in names
+    }
+    outer_metrics = {name: _metrics(norm_y, norm_folds, outer_scores[name]) for name in names}
     result: dict[str, dict[str, Any]] = {}
     for m in modes:
         choice_by_fold = dict(zip(parts, decisions[m]))
-        assigned = [outer_scores[choice_by_fold[folds[i]]][i] for i in range(len(y_true))]
-        nested_val = _metrics(y_true, folds, assigned)[m]
+        assigned = [outer_scores[choice_by_fold[norm_folds[i]]][i] for i in range(len(norm_y))]
+        nested_val = _metrics(norm_y, norm_folds, assigned)[m]
         naive_name = _choose(outer_metrics, m)
         posthoc_val = outer_metrics[naive_name][m]
         baseline_val = outer_metrics[names[0]][m]
@@ -1328,6 +1440,8 @@ def replay_nested_selection(
             "nested_gain": nested_val - baseline_val,
             "posthoc_minus_nested": posthoc_val - nested_val,
             "choices": ",".join(decisions[m]),
+            "choice_list": list(decisions[m]),
+            "choices_by_fold": choice_by_fold,
         }
         for name in names:
             entry[f"fixed_{name}"] = outer_metrics[name][m]
@@ -1365,6 +1479,7 @@ def cmd_selection_check(args: argparse.Namespace) -> int:
     blocks: list[str] | None = None
     folds: list[str] | None = None
     eff_group_col = args.group_col
+    reserved_cols = {c for c in (args.id_col, args.y_col, eff_group_col, args.block_col, args.fold_col) if c}
 
     try:
         if cand_files:
@@ -1372,11 +1487,19 @@ def cmd_selection_check(args: argparse.Namespace) -> int:
                 raise ValueError("SELECTION_INSUFFICIENT_CANDIDATES: --candidate-files requires at least 2 files.")
             if not args.id_col:
                 raise ValueError("SELECTION_MISSING_ID_COL: --candidate-files requires --id-col.")
+            if args.score_col in reserved_cols:
+                raise ValueError(
+                    f"SELECTION_TARGET_COLUMN_AS_SCORE: --score-col '{args.score_col}' overlaps label/structural column."
+                )
             ref_map: dict[str, dict[str, Any]] | None = None
             ref_keys: list[str] = []
             seen_cnames: set[str] = set()
+            seen_paths: set[pathlib.Path] = set()
             for cf_str in cand_files:
                 cp = pathlib.Path(cf_str).resolve()
+                if cp in seen_paths:
+                    raise ValueError(f"SELECTION_DUPLICATE_CANDIDATE_FILE: duplicate file '{cp.name}'.")
+                seen_paths.add(cp)
                 if not cp.is_file():
                     raise ValueError(f"Candidate file not found: {cp}")
                 rows, cols = load_records(cp)
@@ -1446,8 +1569,22 @@ def cmd_selection_check(args: argparse.Namespace) -> int:
                 raise ValueError("Input file contains zero rows.")
             if args.score_cols:
                 cand_names = [c for c in args.score_cols if c]
+                if len(set(cand_names)) != len(cand_names):
+                    raise ValueError("SELECTION_DUPLICATE_SCORE_COL: duplicate column name(s) in --score-cols.")
+                bad_overlap = sorted(set(cand_names) & reserved_cols)
+                if bad_overlap:
+                    raise ValueError(
+                        f"SELECTION_TARGET_COLUMN_AS_SCORE: score column(s) {bad_overlap} overlap label/structural columns."
+                    )
             elif args.score_prefix:
-                cand_names = [c for c in cols if c.startswith(args.score_prefix)]
+                raw_matched = [c for c in cols if c.startswith(args.score_prefix)]
+                bad_overlap = sorted(set(raw_matched) & reserved_cols)
+                if bad_overlap:
+                    raise ValueError(
+                        f"SELECTION_TARGET_COLUMN_AS_SCORE: --score-prefix '{args.score_prefix}' matched "
+                        f"label/structural column(s) {bad_overlap}; rename candidate prefix or pass explicit --score-cols."
+                    )
+                cand_names = raw_matched
             else:
                 raise ValueError("Wide table mode requires --score-cols or --score-prefix.")
             if len(cand_names) < 2:
@@ -1488,6 +1625,31 @@ def cmd_selection_check(args: argparse.Namespace) -> int:
         print(json.dumps({"command": "selection-check", "status": "FAIL", "error": "y_true must contain both class 0 and class 1."}), file=sys.stderr)
         return 1
 
+    warnings: list[str] = []
+    if folds is not None and groups is not None:
+        g2f: dict[str, set[str]] = collections.defaultdict(set)
+        for g, fk in zip(groups, folds):
+            g2f[g].add(fk)
+        leaked_groups = sorted(g for g, fs in g2f.items() if len(fs) > 1)
+        if leaked_groups:
+            if not args.allow_cross_fold_groups:
+                print(
+                    json.dumps(
+                        {
+                            "command": "selection-check",
+                            "status": "FAIL",
+                            "error": (
+                                f"SELECTION_GROUP_FOLD_LEAKAGE: {len(leaked_groups)} group(s) span multiple folds "
+                                f"(e.g. {leaked_groups[:5]}); pass --allow-cross-fold-groups only if intentional."
+                            ),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    file=sys.stderr,
+                )
+                return 1
+            warnings.append("CROSS_FOLD_GROUPS_ALLOWED_BY_FLAG")
+
     eff_perm_mode = ("group" if eff_group_col else "row") if args.perm_mode == "auto" else args.perm_mode
     if eff_perm_mode == "group" and groups is None:
         print(json.dumps({"command": "selection-check", "status": "FAIL", "error": "--perm-mode group requires --group-col."}), file=sys.stderr)
@@ -1507,7 +1669,6 @@ def cmd_selection_check(args: argparse.Namespace) -> int:
     design = _analyze_exchange_design(y_true, groups, blocks, eff_perm_mode)
     movable_units = design["movable_units"]
     assignments = design["assignments"]
-    floor: Fraction = design["floor"]
     if movable_units == 0 or assignments <= 1:
         print(
             json.dumps(
@@ -1527,30 +1688,32 @@ def cmd_selection_check(args: argparse.Namespace) -> int:
         )
         return 1
 
+    # Tail-aware exact p-value lower bound (right tail does not double via global label complement)
+    floor_num = 2 if (args.tail == "two-sided" and design["complement_symmetric"]) else 1
+    floor = Fraction(floor_num, assignments)
     exact_floor_float = _format_floor_float(floor)
+    exact_floor_fraction = f"{floor.numerator}/{floor.denominator}" if floor.denominator.bit_length() <= 160 else None
+    exact_floor_log10 = round(math.log10(floor.numerator) - math.log10(floor.denominator), 6)
     p_below_alpha_possible = floor < Fraction(str(args.alpha))
-    warnings: list[str] = []
+    monte_carlo_resolution = 1.0 / (args.n_perms + 1.0)
+
     if eff_group_col and args.perm_mode == "row":
         warnings.append("ROW_PERMUTATION_IGNORES_GROUP_COL")
     if not p_below_alpha_possible:
         warnings.append("EXACT_P_FLOOR_AT_OR_ABOVE_ALPHA")
+    if monte_carlo_resolution > args.alpha:
+        warnings.append("MONTE_CARLO_RESOLUTION_ABOVE_ALPHA")
 
     n = len(y_true)
     k_count = len(cand_names)
     ranks_by_cand = [_ranks2(sc) for sc in cand_scores]
-    candidate_aurocs = [compute_auroc(y_true, sc) for sc in cand_scores]
+    winner_idx, obs_objs_frac, candidate_aurocs = _select_winner_exact(y_true, cand_scores, args.tail)
     baseline_name = cand_names[0]
     baseline_auroc = candidate_aurocs[0]
-
-    if args.tail == "right":
-        winner_idx = max(range(k_count), key=lambda k: candidate_aurocs[k])
-        obs_stat = candidate_aurocs[winner_idx]
-    else:
-        winner_idx = max(range(k_count), key=lambda k: abs(candidate_aurocs[k] - 0.5))
-        obs_stat = abs(candidate_aurocs[winner_idx] - 0.5)
-
+    baseline_obj = float(obs_objs_frac[0])
     winner_name = cand_names[winner_idx]
     winner_auroc = candidate_aurocs[winner_idx]
+    obs_stat = float(obs_objs_frac[winner_idx])
     winner_ranks = ranks_by_cand[winner_idx]
 
     rng = random.Random(args.seed)
@@ -1593,27 +1756,30 @@ def cmd_selection_check(args: argparse.Namespace) -> int:
         if max_val >= obs_stat - 1e-12:
             reselect_extreme += 1
 
-    naive_winner_p = (1.0 + fixed_extreme) / (args.n_perms + 1.0)
-    reselect_max_p = (1.0 + reselect_extreme) / (args.n_perms + 1.0)
+    sampled_naive_p = (1.0 + fixed_extreme) / (args.n_perms + 1.0)
+    sampled_reselect_p = (1.0 + reselect_extreme) / (args.n_perms + 1.0)
 
-    eff_naive_p = max(naive_winner_p, exact_floor_float) if (not p_below_alpha_possible and exact_floor_float is not None) else naive_winner_p
-    eff_reselect_p = max(reselect_max_p, exact_floor_float) if (not p_below_alpha_possible and exact_floor_float is not None) else reselect_max_p
+    # Effective p-values are independent of user-selected alpha.
+    eff_naive_p = max(sampled_naive_p, exact_floor_float) if exact_floor_float is not None else sampled_naive_p
+    eff_reselect_p = max(sampled_reselect_p, exact_floor_float) if exact_floor_float is not None else sampled_reselect_p
+    if exact_floor_float is not None and sampled_reselect_p < exact_floor_float - 1e-15:
+        warnings.append("SAMPLED_P_BELOW_EXACT_FLOOR_CLAMPED")
 
     if not p_below_alpha_possible:
         significant = False
         status = "NOT_SIGNIFICANT"
-    elif naive_winner_p < args.alpha <= reselect_max_p:
+    elif eff_naive_p < args.alpha <= eff_reselect_p:
         warnings.append("SELECTION_BIAS_SIGNIFICANCE_LOST")
         significant = False
         status = "NOT_SIGNIFICANT_AFTER_SELECTION"
-    elif reselect_max_p < args.alpha:
+    elif eff_reselect_p < args.alpha:
         significant = True
         status = "PASS" if winner_auroc >= 0.5 else "SIGNIFICANT_INVERSE"
     else:
         significant = False
         status = "NOT_SIGNIFICANT"
 
-    # Optional cross-fold OOF table selection replay (no outer-fold row/label access during selection)
+    # Optional cross-fold OOF table selection replay using the SAME exact objective as full-table selection
     cross_fold_replay: dict[str, Any] | None = None
     selection_replay_scope = "fixed_candidate_matrix"
     if folds is not None:
@@ -1622,24 +1788,30 @@ def cmd_selection_check(args: argparse.Namespace) -> int:
             {y_true[i] for i in range(n) if folds[i] != fk} == {0, 1} for fk in unique_folds
         ):
             selection_replay_scope = "oof_table_selection_only"
+            warnings.append("OOF_TABLE_REPLAY_CANNOT_ISOLATE_UPSTREAM_REFIT")
             fold_choices: dict[str, str] = {}
             fold_choice_idx: dict[str, int] = {}
             for fk in unique_folds:
                 tr_idx = [i for i in range(n) if folds[i] != fk]
                 tr_y = [y_true[i] for i in tr_idx]
-                tr_aucs = [compute_auroc(tr_y, [cand_scores[k][i] for i in tr_idx]) for k in range(k_count)]
-                best_tr = max(tr_aucs)
-                pick_k = next(k for k in range(k_count) if best_tr - tr_aucs[k] <= 1e-12)
+                tr_cands = [[cand_scores[k][i] for i in tr_idx] for k in range(k_count)]
+                pick_k, _, _ = _select_winner_exact(tr_y, tr_cands, args.tail)
                 fold_choices[fk] = cand_names[pick_k]
                 fold_choice_idx[fk] = pick_k
             assigned = [cand_scores[fold_choice_idx[folds[i]]][i] for i in range(n)]
-            cf_auc = compute_auroc(y_true, assigned)
+            cf_auc_frac = _exact_auroc_fraction(y_true, assigned)
+            cf_auc = float(cf_auc_frac)
+            cf_obj = float(cf_auc_frac if args.tail == "right" else abs(cf_auc_frac - Fraction(1, 2)))
             app_gain = winner_auroc - baseline_auroc
             cf_gain = cf_auc - baseline_auroc
-            if app_gain > 1e-12 and cf_gain < -1e-12:
+            app_obj_gain = obs_stat - baseline_obj
+            cf_obj_gain = cf_obj - baseline_obj
+            if app_obj_gain > 1e-12 and cf_obj_gain < -1e-12:
                 warnings.append("POSTHOC_GAIN_REVERSES_OUT_OF_FOLD")
             cross_fold_replay = {
                 "scope": selection_replay_scope,
+                "objective": "auroc" if args.tail == "right" else "abs_auroc_dev",
+                "upstream_refit_isolated": False,
                 "fold_count": len(unique_folds),
                 "fold_choices": fold_choices,
                 "baseline_candidate": baseline_name,
@@ -1649,6 +1821,12 @@ def cmd_selection_check(args: argparse.Namespace) -> int:
                 "apparent_posthoc_gain": round(app_gain, 6),
                 "cross_fold_selected_gain": round(cf_gain, 6),
                 "optimism_gap": round(winner_auroc - cf_auc, 6),
+                "baseline_objective": round(baseline_obj, 6),
+                "posthoc_winner_objective": round(obs_stat, 6),
+                "cross_fold_selected_objective": round(cf_obj, 6),
+                "apparent_posthoc_objective_gain": round(app_obj_gain, 6),
+                "cross_fold_selected_objective_gain": round(cf_obj_gain, 6),
+                "objective_optimism_gap": round(obs_stat - cf_obj, 6),
             }
         else:
             warnings.append("CROSS_FOLD_REPLAY_SKIPPED_INSUFFICIENT_FOLDS")
@@ -1666,7 +1844,10 @@ def cmd_selection_check(args: argparse.Namespace) -> int:
         "movable_units": movable_units,
         "theoretical_configurations": _concise_int(assignments),
         "exact_p_lower_bound": exact_floor_float,
+        "exact_p_lower_bound_fraction": exact_floor_fraction,
+        "exact_p_lower_bound_log10": exact_floor_log10,
         "p_below_alpha_possible": p_below_alpha_possible,
+        "monte_carlo_resolution": monte_carlo_resolution,
         "n_perms": args.n_perms,
         "seed": args.seed,
         "alpha": args.alpha,
@@ -1676,18 +1857,21 @@ def cmd_selection_check(args: argparse.Namespace) -> int:
         "winner_auroc": round(winner_auroc, 6),
         "fixed_extreme_count": fixed_extreme,
         "reselect_extreme_count": reselect_extreme,
-        "naive_winner_p": round(eff_naive_p, 6),
-        "reselect_max_p": round(eff_reselect_p, 6),
+        "sampled_naive_winner_p": round(sampled_naive_p, 12),
+        "sampled_reselect_max_p": round(sampled_reselect_p, 12),
+        "naive_winner_p": round(eff_naive_p, 12),
+        "reselect_max_p": round(eff_reselect_p, 12),
         "candidate_aurocs": {name: round(val, 6) for name, val in zip(cand_names, candidate_aurocs)},
         "cross_fold_replay": cross_fold_replay,
         "warnings": warnings,
         "interpretation_note": (
             "Compares fixed-winner permutation against max-statistic permutation across all supplied "
-            "candidates on identical label shuffles. Table-level replay does not re-fit upstream "
-            "feature engineering or model weights; use replay_nested_selection() with oof_fn for full refit replay."
+            "candidates on identical label shuffles. Table-level replay cannot isolate upstream refit "
+            "leakage in precomputed OOF scores or unsubmitted candidate searches; use "
+            "replay_nested_selection() with a leak-free oof_fn for full refit replay."
         ),
     }
-    print(json.dumps(out, ensure_ascii=False))
+    print(json.dumps(out, ensure_ascii=False, allow_nan=False))
     return 0
 
 
@@ -1709,57 +1893,80 @@ def cmd_null_check(args: argparse.Namespace) -> int:
     if args.json_file:
         jp = pathlib.Path(args.json_file).resolve()
         if not jp.is_file():
-            print(json.dumps({"status": "FAIL", "error": f"JSON file not found: {jp}"}), file=sys.stderr)
+            print(json.dumps({"command": "null-check", "status": "FAIL", "error": f"JSON file not found: {jp}"}), file=sys.stderr)
             return 1
-        data = json.loads(jp.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(jp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(json.dumps({"command": "null-check", "status": "FAIL", "error": f"INVALID_JSON_FILE: {exc}"}, ensure_ascii=False), file=sys.stderr)
+            return 1
         if isinstance(data, dict) and isinstance(data.get("scores"), list):
             raw_list = data["scores"]
         elif isinstance(data, list):
             raw_list = data
         else:
-            print(json.dumps({"status": "FAIL", "error": "JSON file must be a list of numbers or {'scores': [...]}."}), file=sys.stderr)
+            print(json.dumps({"command": "null-check", "status": "FAIL", "error": "JSON file must be a list of numbers or {'scores': [...]}."}), file=sys.stderr)
             return 1
         try:
-            scores = [float(x) for x in raw_list]
+            for x in raw_list:
+                if x is None or isinstance(x, bool):
+                    raise ValueError(f"Boolean or null AUROC score is invalid: {x!r}")
+                scores.append(float(x))
         except (TypeError, ValueError) as exc:
-            print(json.dumps({"status": "FAIL", "error": str(exc)}), file=sys.stderr)
+            print(json.dumps({"command": "null-check", "status": "FAIL", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
             return 1
     elif args.scores:
         scores = list(args.scores)
     else:
-        print(json.dumps({"status": "FAIL", "error": "Provide --scores or --json-file."}), file=sys.stderr)
+        print(json.dumps({"command": "null-check", "status": "FAIL", "error": "Provide --scores or --json-file."}), file=sys.stderr)
         return 1
 
     if not scores:
-        print(json.dumps({"status": "FAIL", "error": "No AUROC scores provided."}), file=sys.stderr)
+        print(json.dumps({"command": "null-check", "status": "FAIL", "error": "No AUROC scores provided."}), file=sys.stderr)
         return 1
-    if any(math.isnan(s) or math.isinf(s) for s in scores):
-        print(json.dumps({"status": "FAIL", "error": "Encountered NaN or Inf score value."}), file=sys.stderr)
+    if any(not math.isfinite(s) for s in scores):
+        print(json.dumps({"command": "null-check", "status": "FAIL", "error": "Encountered NaN or Inf score value."}), file=sys.stderr)
+        return 1
+    if any(s < 0.0 or s > 1.0 for s in scores):
+        print(
+            json.dumps(
+                {
+                    "command": "null-check",
+                    "status": "FAIL",
+                    "error": "INVALID_AUROC_RANGE: null-check AUROC scores must lie within [0.0, 1.0].",
+                }
+            ),
+            file=sys.stderr,
+        )
         return 1
 
+    eps = 1e-12
     m, sd = mean_std(scores)
     mean_dev = abs(m - 0.5)
     max_abs_dev_obs = max(abs(s - 0.5) for s in scores)
-    inverse_shortcut_flag = m < (0.5 - args.max_abs_dev)
-    positive_shortcut_flag = m > (0.5 + args.max_abs_dev)
+    inverse_shortcut_flag = m < (0.5 - args.max_abs_dev - eps)
+    positive_shortcut_flag = m > (0.5 + args.max_abs_dev + eps)
 
     sufficient_runs = len(scores) >= args.min_runs
+    all_equal = len(set(scores)) == 1
     warnings: list[str] = []
     if not sufficient_runs:
         warnings.append("LOW_PERM_COUNT")
-    if len(scores) >= 2 and sd < 1e-12:
+    if len(scores) >= 2 and all_equal:
         warnings.append("ZERO_NULL_VARIANCE")
+    elif len(scores) >= 2 and sd < 1e-12:
+        warnings.append("NEAR_ZERO_NULL_VARIANCE")
 
     errors: list[str] = []
-    if mean_dev > args.max_abs_dev:
+    if mean_dev > args.max_abs_dev + eps:
         errors.append(
             f"MEAN_DEVIATION_EXCEEDED: |mean({m:.4f}) - 0.5| = {mean_dev:.4f} > {args.max_abs_dev:.4f}"
         )
-    if args.max_single_dev > 0 and max_abs_dev_obs > args.max_single_dev:
+    if args.max_single_dev > 0 and max_abs_dev_obs > args.max_single_dev + eps:
         errors.append(
             f"EXTREME_SINGLE_RUN_DEVIATION: max|score - 0.5| = {max_abs_dev_obs:.4f} > {args.max_single_dev:.4f}"
         )
-    if args.max_std > 0 and sd > args.max_std:
+    if args.max_std > 0 and sd > args.max_std + eps:
         errors.append(
             f"EXCESSIVE_NULL_STD: std={sd:.4f} > max_std={args.max_std:.4f}"
         )
@@ -1772,7 +1979,7 @@ def cmd_null_check(args: argparse.Namespace) -> int:
         status = "INSUFFICIENT_RUNS"
         errors.insert(0, f"INSUFFICIENT_NULL_RUNS: n_runs={len(scores)} < min_runs={args.min_runs}")
         ok = False
-    elif args.strict and len(scores) >= 2 and sd < 1e-12:
+    elif args.strict and len(scores) >= 2 and all_equal:
         status = "FAIL"
         errors.append("DEGENERATE_CONSTANT_NULL_RUNS: all null-check runs produced identical AUROC (std=0).")
         ok = False
@@ -1799,7 +2006,7 @@ def cmd_null_check(args: argparse.Namespace) -> int:
         "warnings": warnings,
         "errors": errors,
     }
-    print(json.dumps(out, ensure_ascii=False), file=(sys.stdout if ok else sys.stderr))
+    print(json.dumps(out, ensure_ascii=False, allow_nan=False), file=(sys.stdout if ok else sys.stderr))
     return 0 if ok else 1
 
 
@@ -1865,8 +2072,8 @@ def cmd_collapse_check(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Zero-dependency empirical negative-control utilities for PulseForge.")
-    sub = p.add_subparsers(dest="command", required=True)
+    p = _JsonArgumentParser(description="Zero-dependency empirical negative-control utilities for PulseForge.")
+    sub = p.add_subparsers(dest="command", required=True, parser_class=_JsonArgumentParser)
 
     pp = sub.add_parser("permutation", help="Compute tie-aware AUROC, Macro-F1, and two-sided permutation test.")
     pp.add_argument("input_file", help="CSV, TSV, or JSON prediction table.")
@@ -1924,6 +2131,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--group-col", default="")
     ps.add_argument("--block-col", default="")
     ps.add_argument("--fold-col", default="", help="Optional fold column to also run out-of-fold table selection replay.")
+    ps.add_argument("--allow-cross-fold-groups", action="store_true", help="Allow groups spanning multiple folds in table-level selection-check.")
     ps.add_argument("--perm-mode", choices=("auto", "row", "group"), default="auto")
     ps.add_argument("--tail", choices=("two-sided", "right"), default="two-sided")
     ps.add_argument("--n-perms", type=int, default=999)
@@ -1944,15 +2152,22 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command == "permutation":
-        return cmd_permutation(args)
-    if args.command == "compare":
-        return cmd_compare(args)
-    if args.command == "null-check":
-        return cmd_null_check(args)
-    if args.command == "selection-check":
-        return cmd_selection_check(args)
-    return cmd_collapse_check(args)
+    try:
+        if args.command == "permutation":
+            return cmd_permutation(args)
+        if args.command == "compare":
+            return cmd_compare(args)
+        if args.command == "null-check":
+            return cmd_null_check(args)
+        if args.command == "selection-check":
+            return cmd_selection_check(args)
+        return cmd_collapse_check(args)
+    except (OSError, ValueError, OverflowError, json.JSONDecodeError) as exc:
+        print(
+            json.dumps({"status": "FAIL", "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        return 1
 
 
 if __name__ == "__main__":

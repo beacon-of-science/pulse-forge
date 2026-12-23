@@ -225,17 +225,35 @@ $sessionMetaPath = Join-Path $logDir "session_${Tag}.json"
 $sealOracleScript = Join-Path $PSScriptRoot "seal_oracle.py"
 $sealSplitScript  = Join-Path $PSScriptRoot "seal_split.py"
 function Invoke-SealVerify([string]$PhaseLabel) {
-    if ([string]::IsNullOrWhiteSpace($SealedManifest)) { return }
+    if ([string]::IsNullOrWhiteSpace($SealedManifest)) {
+        return @{
+            ok = $true
+            status = "SKIPPED"
+            manifest_sha256 = $null
+            root_hash = $null
+            error = $null
+        }
+    }
     if (-not (Test-Path -LiteralPath $SealedManifest -PathType Leaf)) {
-        Write-Error "[$PhaseLabel] SealedManifest not found: $SealedManifest"
-        exit 3
+        return @{
+            ok = $false
+            status = "FAILED"
+            manifest_sha256 = $null
+            root_hash = $null
+            error = "[$PhaseLabel] SealedManifest not found: $SealedManifest"
+        }
     }
     $resolvedManifest = (Resolve-Path -LiteralPath $SealedManifest).Path
+    $manifestSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $resolvedManifest).Hash.ToLowerInvariant()
     $sealScript = $sealOracleScript
+    $rootHash = $null
     try {
         $manifestObj = [System.IO.File]::ReadAllText($resolvedManifest, $utf8NoBom) | ConvertFrom-Json
         if ($manifestObj.schema -eq "pulse-forge.split-seal.v1") {
             $sealScript = $sealSplitScript
+        }
+        if ($manifestObj.root_hash) {
+            $rootHash = [string]$manifestObj.root_hash
         }
     } catch {
         $sealScript = $sealOracleScript
@@ -249,29 +267,63 @@ function Invoke-SealVerify([string]$PhaseLabel) {
         } elseif ($allPy.Count -gt 0) {
             $pyCmd = $allPy[0].Source
         } else {
-            Write-Error "[$PhaseLabel] Python executable not found for seal verification."
-            exit 3
+            return @{
+                ok = $false
+                status = "FAILED"
+                manifest_sha256 = $manifestSha
+                root_hash = $rootHash
+                error = "[$PhaseLabel] Python executable not found for seal verification."
+            }
         }
     }
     $verArgs = @("-B", "-X", "utf8", $sealScript, "verify", "--manifest", $resolvedManifest)
     if (-not [string]::IsNullOrWhiteSpace($SealedAnchor)) {
         if (-not (Test-Path -LiteralPath $SealedAnchor -PathType Leaf)) {
-            Write-Error "[$PhaseLabel] SealedAnchor not found: $SealedAnchor"
-            exit 3
+            return @{
+                ok = $false
+                status = "FAILED"
+                manifest_sha256 = $manifestSha
+                root_hash = $rootHash
+                error = "[$PhaseLabel] SealedAnchor not found: $SealedAnchor"
+            }
         }
         $verArgs += @("--anchor-file", (Resolve-Path -LiteralPath $SealedAnchor).Path)
     }
     if (-not [string]::IsNullOrWhiteSpace($SealedTarget)) {
         $verArgs += (Resolve-Path -LiteralPath $SealedTarget).Path
     }
-    & $pyCmd @verArgs | Out-Null
+    $verOut = & $pyCmd @verArgs 2>&1
     if ($LASTEXITCODE -ne 0) {
-        [Console]::Error.WriteLine("[BLOCKED: SEAL_VIOLATION_$PhaseLabel] Sealed oracle failed SHA-256 integrity check ($SealedManifest)!")
-        exit 3
+        return @{
+            ok = $false
+            status = "FAILED"
+            manifest_sha256 = $manifestSha
+            root_hash = $rootHash
+            error = "[BLOCKED: SEAL_VIOLATION_$PhaseLabel] Sealed oracle failed SHA-256 integrity check ($SealedManifest)!"
+        }
+    }
+    try {
+        $verJson = ($verOut | Out-String) | ConvertFrom-Json
+        if ($verJson.root_hash) {
+            $rootHash = [string]$verJson.root_hash
+        }
+    } catch {
+    }
+    return @{
+        ok = $true
+        status = "VERIFIED"
+        manifest_sha256 = $manifestSha
+        root_hash = $rootHash
+        error = $null
     }
 }
 
-Invoke-SealVerify -PhaseLabel "PREFLIGHT"
+$preflightSeal = Invoke-SealVerify -PhaseLabel "PREFLIGHT"
+$preflightStatus = $preflightSeal.status
+$postflightStatus = "NOT_RUN"
+$sealErrorMsg = $null
+$pinnedManifestSha = $preflightSeal.manifest_sha256
+$pinnedRootHash = $preflightSeal.root_hash
 
 # Construct exact Codex CLI command line
 $q = '"'
@@ -350,7 +402,7 @@ $parts.Add("-")
 $coreCmd = ($parts -join " ")
 $cmdArgLine = "/d /s /c ${q}${coreCmd} < ${q}${savedPromptPath}${q} 2> ${q}${stderrPath}${q}${q}"
 
-function Write-SessionMeta([string]$Sid, [int]$ProcId, [string]$State, [Nullable[int]]$ExitCodeVal, $ElapsedSec = $null) {
+function Write-SessionMeta([string]$Sid, [int]$ProcId, [string]$State, [Nullable[int]]$ExitCodeVal, $ElapsedSec = $null, $BackendExitCodeVal = $null) {
     $metaModel = if ([string]::IsNullOrWhiteSpace($Model)) { "<config.toml default>" } else { $Model }
     $metaEffort = if ([string]::IsNullOrWhiteSpace($ReasoningEffort)) { "<config.toml default>" } else { $ReasoningEffort }
     $metaSandbox = if ($BypassSandbox) {
@@ -384,8 +436,13 @@ function Write-SessionMeta([string]$Sid, [int]$ProcId, [string]$State, [Nullable
         prompt_file             = $savedPromptPath
         prompt_chars            = $PromptText.Length
         spark_over_prompt_warn  = $sparkOverPromptWarning
-        sealed_manifest         = if ([string]::IsNullOrWhiteSpace($SealedManifest)) { $null } else { (Resolve-Path -LiteralPath $SealedManifest).Path }
-        sealed_anchor           = if ([string]::IsNullOrWhiteSpace($SealedAnchor)) { $null } else { (Resolve-Path -LiteralPath $SealedAnchor).Path }
+        sealed_manifest         = if ([string]::IsNullOrWhiteSpace($SealedManifest)) { $null } elseif (Test-Path -LiteralPath $SealedManifest) { (Resolve-Path -LiteralPath $SealedManifest).Path } else { $SealedManifest }
+        sealed_anchor           = if ([string]::IsNullOrWhiteSpace($SealedAnchor)) { $null } elseif (Test-Path -LiteralPath $SealedAnchor) { (Resolve-Path -LiteralPath $SealedAnchor).Path } else { $SealedAnchor }
+        pinned_manifest_sha256  = $pinnedManifestSha
+        pinned_root_hash        = $pinnedRootHash
+        preflight_seal_check    = $preflightStatus
+        postflight_seal_check   = $postflightStatus
+        seal_error              = $sealErrorMsg
         stream_jsonl            = $streamPath
         final_markdown          = $finalPath
         stderr_log              = $stderrPath
@@ -395,19 +452,32 @@ function Write-SessionMeta([string]$Sid, [int]$ProcId, [string]$State, [Nullable
         pid                     = $ProcId
         updated_at_utc          = (Get-Date).ToUniversalTime().ToString("o")
         exit_code               = $ExitCodeVal
+        backend_exit_code       = $BackendExitCodeVal
     }
     $jsonText = ($meta | ConvertTo-Json -Depth 5) + "`n"
     [System.IO.File]::WriteAllText($sessionMetaPath, $jsonText, $utf8NoBom)
 }
 
+if (-not $preflightSeal.ok) {
+    $sealErrorMsg = $preflightSeal.error
+    Write-SessionMeta -Sid $(if ($isResume) { $ResumeSessionId } else { "" }) -ProcId 0 -State "FAILED" -ExitCodeVal 3
+    [Console]::Error.WriteLine($sealErrorMsg)
+    exit 3
+}
+
 if ($DryRun) {
     $previewSid = if ($isResume) { $ResumeSessionId } else { "<pending-new-thread>" }
+    $postflightStatus = "NOT_RUN"
     Write-SessionMeta -Sid $previewSid -ProcId 0 -State "DRY_RUN" -ExitCodeVal 0
     Write-Output "DRY_RUN_ROLE=$Role"
     Write-Output "DRY_RUN_WORKDIR=$resolvedWorkDir"
     Write-Output "DRY_RUN_CMD=$cmdArgLine"
     Write-Output "DRY_RUN_META=$sessionMetaPath"
     exit 0
+}
+
+if (Test-Path -LiteralPath $finalPath -PathType Leaf) {
+    Remove-Item -LiteralPath $finalPath -Force -ErrorAction SilentlyContinue
 }
 
 $psi = [System.Diagnostics.ProcessStartInfo]::new()
@@ -490,15 +560,34 @@ finally {
 }
 
 $elapsedFinal = [Math]::Round($swWatch.Elapsed.TotalSeconds, 2)
-if ($null -ne $timeoutReason) {
-    [Console]::Error.WriteLine("[BLOCKED: $timeoutReason] Process terminated after ${elapsedFinal}s.")
-    Write-SessionMeta -Sid $detectedSid -ProcId $proc.Id -State $timeoutReason -ExitCodeVal 124 -ElapsedSec $elapsedFinal
-} else {
-    Write-SessionMeta -Sid $detectedSid -ProcId $proc.Id -State $(if ($exitCode -eq 0) { "COMPLETED" } else { "FAILED" }) -ExitCodeVal $exitCode -ElapsedSec $elapsedFinal
+$backendExitFinal = if ($null -ne $timeoutReason) { 124 } else { $exitCode }
+
+# Post-flight integrity & identity verification on sealed oracle before recording final state!
+$postflightSeal = Invoke-SealVerify -PhaseLabel "POSTFLIGHT"
+$identityError = $null
+if ($postflightSeal.ok -and $preflightSeal.status -eq "VERIFIED") {
+    if ($pinnedManifestSha -ne $postflightSeal.manifest_sha256) {
+        $identityError = "[BLOCKED: SEAL_IDENTITY_CHANGED_DURING_RUN] manifest_sha256 changed between preflight ($pinnedManifestSha) and postflight ($($postflightSeal.manifest_sha256))."
+    } elseif ($pinnedRootHash -ne $postflightSeal.root_hash) {
+        $identityError = "[BLOCKED: SEAL_IDENTITY_CHANGED_DURING_RUN] root_hash changed between preflight ($pinnedRootHash) and postflight ($($postflightSeal.root_hash))."
+    }
 }
 
-# Post-flight integrity verification on sealed oracle!
-Invoke-SealVerify -PhaseLabel "POSTFLIGHT"
+if ((-not $postflightSeal.ok) -or ($null -ne $identityError)) {
+    $postflightStatus = "FAILED"
+    $sealErrorMsg = if ($null -ne $identityError) { $identityError } else { $postflightSeal.error }
+    Write-SessionMeta -Sid $detectedSid -ProcId $proc.Id -State "FAILED" -ExitCodeVal 3 -ElapsedSec $elapsedFinal -BackendExitCodeVal $backendExitFinal
+    [Console]::Error.WriteLine($sealErrorMsg)
+    exit 3
+}
+
+$postflightStatus = $postflightSeal.status
+if ($null -ne $timeoutReason) {
+    [Console]::Error.WriteLine("[BLOCKED: $timeoutReason] Process terminated after ${elapsedFinal}s.")
+    Write-SessionMeta -Sid $detectedSid -ProcId $proc.Id -State $timeoutReason -ExitCodeVal 124 -ElapsedSec $elapsedFinal -BackendExitCodeVal $backendExitFinal
+} else {
+    Write-SessionMeta -Sid $detectedSid -ProcId $proc.Id -State $(if ($exitCode -eq 0) { "COMPLETED" } else { "FAILED" }) -ExitCodeVal $exitCode -ElapsedSec $elapsedFinal -BackendExitCodeVal $backendExitFinal
+}
 
 if (Test-Path -LiteralPath $finalPath) {
     $finalMsg = [System.IO.File]::ReadAllText($finalPath, $utf8NoBom)

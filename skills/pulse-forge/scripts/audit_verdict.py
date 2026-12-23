@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime as dt
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
@@ -38,6 +39,38 @@ VALID_LEVELS = ("L1", "L2", "L3", "L4", "L5")
 VALID_SEVERITIES = ("P0", "P1", "P2", "P3")
 VALID_STATUSES = ("OPEN", "RESOLVED")
 SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+_SELF_REF_SCHEMAS = {
+    "pulse-forge.audit-verdict.v1",
+    "pulse-forge.oracle-seal.v1",
+    "pulse-forge.split-seal.v1",
+    "pulse-forge.anchor-receipt.v1",
+}
+_LEVEL_RANK = {lv: i for i, lv in enumerate(VALID_LEVELS)}
+
+
+def _is_finite_json_number(val: Any) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except OverflowError:
+        return False
+
+
+def _to_decimal_exact(val: Any) -> Decimal | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        if not math.isfinite(float(val)):
+            return None
+        d = Decimal(str(val))
+    except (InvalidOperation, ValueError, OverflowError):
+        return None
+    if not d.is_finite():
+        return None
+    if abs(d.adjusted()) > 308 and d != 0:
+        return None
+    return d
 
 
 def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
@@ -172,7 +205,7 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
                     if isinstance(exp, bool) or isinstance(exp, str):
                         pass
                     elif isinstance(exp, (int, float)):
-                        if not math.isfinite(float(exp)):
+                        if not _is_finite_json_number(exp) or _to_decimal_exact(exp) is None:
                             errors.append(f"claim_bindings[{idx}] 'expected' must be finite.")
                     else:
                         errors.append(
@@ -180,11 +213,12 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
                         )
                 if "tol" in item and item["tol"] is not None:
                     tol_val = item["tol"]
+                    tol_dec = _to_decimal_exact(tol_val)
                     if (
                         isinstance(tol_val, bool)
                         or not isinstance(tol_val, (int, float))
-                        or not math.isfinite(float(tol_val))
-                        or float(tol_val) < 0.0
+                        or tol_dec is None
+                        or tol_dec < 0
                     ):
                         errors.append(
                             f"claim_bindings[{idx}] 'tol' must be a finite non-negative number."
@@ -210,6 +244,7 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
     valid_split_roles = ("dev_regression", "final_holdout", "nested_cv")
     sel_audit = data.get("selection_audit")
     repeated_holdout_warn = False
+    holdout_cap_exceeded = False
     if "selection_audit" in data and sel_audit is not None:
         if not isinstance(sel_audit, dict):
             errors.append("'selection_audit' must be an object when provided.")
@@ -226,10 +261,21 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
                 esr = sel_audit["evaluation_split_role"]
                 if esr not in valid_split_roles:
                     errors.append(f"'selection_audit.evaluation_split_role' must be one of {valid_split_roles}.")
+            if "split_id" in sel_audit and sel_audit["split_id"] is not None:
+                sid = sel_audit["split_id"]
+                if not isinstance(sid, str) or not sid.strip():
+                    errors.append("'selection_audit.split_id' must be a non-empty string when provided.")
             if "holdout_access_count" in sel_audit and sel_audit["holdout_access_count"] is not None:
                 hac = sel_audit["holdout_access_count"]
                 if type(hac) is not int or hac < 0:
                     errors.append("'selection_audit.holdout_access_count' must be a non-negative integer.")
+            if sel_audit.get("evaluation_split_role") == "final_holdout":
+                hac_fh = sel_audit.get("holdout_access_count")
+                if type(hac_fh) is not int or hac_fh < 1:
+                    errors.append(
+                        "'selection_audit.holdout_access_count' must be a positive integer when "
+                        "evaluation_split_role='final_holdout'."
+                    )
             if "equal_budget_baseline" in sel_audit and sel_audit["equal_budget_baseline"] is not None:
                 if type(sel_audit["equal_budget_baseline"]) is not bool:
                     errors.append("'selection_audit.equal_budget_baseline' must be a boolean.")
@@ -239,6 +285,8 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
                 and sel_audit["holdout_access_count"] > 1
             ):
                 repeated_holdout_warn = True
+                if level in _LEVEL_RANK and _LEVEL_RANK[level] >= _LEVEL_RANK["L3"]:
+                    holdout_cap_exceeded = True
 
     # Hard consistency invariants
     if light == "GREEN" and seal_verified is False:
@@ -273,9 +321,12 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
         and verified_claim_count > 0
         and lean_verified is not False
         and anchor_verified is not False
+        and not holdout_cap_exceeded
     )
     if not schema_valid:
         closure_decision = "INVALID_VERDICT"
+    elif light == "GREEN" and holdout_cap_exceeded:
+        closure_decision = "STALE"
     elif release_ready:
         closure_decision = "READY_TO_CLOSE"
     elif light == "GREEN" and verified_claim_count == 0:
@@ -285,13 +336,16 @@ def validate_verdict_data(data: Any) -> tuple[list[str], dict[str, Any]]:
     else:
         closure_decision = "VETOED"
 
+    safe_round = rnd if type(rnd) is int else 0
     meta = {
         "schema_valid": schema_valid,
         "release_ready": release_ready,
+        "declaration_ready": release_ready,
         "closure_decision": closure_decision,
-        "tag": data.get("tag", ""),
-        "track": data.get("track", ""),
-        "round": data.get("round", 0),
+        "holdout_cap_exceeded": holdout_cap_exceeded,
+        "tag": data.get("tag", "") if isinstance(data.get("tag"), str) else "",
+        "track": data.get("track", "") if isinstance(data.get("track"), str) else "",
+        "round": safe_round,
         "light": light,
         "evidence_level": level,
         "seal_verified": seal_verified,
@@ -515,7 +569,6 @@ _TOKEN_RE = re.compile(
     r"(?P<word>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)|"
     r"(?P<num>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?%?)"
 )
-_LEVEL_RANK = {lv: i for i, lv in enumerate(VALID_LEVELS)}
 
 
 def _sha256_file(path: pathlib.Path) -> str:
@@ -532,7 +585,7 @@ def _sha256_file(path: pathlib.Path) -> str:
 def _extract_leaf_entries(
     obj: Any,
     file_stem_lower: str,
-    out: list[tuple[str, tuple[str, ...], float]],
+    out: list[tuple[str, tuple[str, ...], Decimal]],
     path: tuple[str, ...] = (),
 ) -> None:
     if isinstance(obj, dict):
@@ -542,9 +595,9 @@ def _extract_leaf_entries(
             if isinstance(v, bool):
                 continue
             if isinstance(v, (int, float)):
-                fv = float(v)
-                if math.isfinite(fv):
-                    out.append((file_stem_lower, next_path, fv))
+                dv = _to_decimal_exact(v)
+                if dv is not None:
+                    out.append((file_stem_lower, next_path, dv))
             else:
                 _extract_leaf_entries(v, file_stem_lower, out, next_path)
     elif isinstance(obj, list):
@@ -553,9 +606,9 @@ def _extract_leaf_entries(
             if isinstance(item, bool):
                 continue
             if isinstance(item, (int, float)):
-                fv = float(item)
-                if math.isfinite(fv):
-                    out.append((file_stem_lower, next_path, fv))
+                dv = _to_decimal_exact(item)
+                if dv is not None:
+                    out.append((file_stem_lower, next_path, dv))
             else:
                 _extract_leaf_entries(item, file_stem_lower, out, next_path)
 
@@ -575,50 +628,128 @@ def _lookup_json_field(obj: Any, field_path: str) -> Any:
     return cur
 
 
-def _parse_numeric_token(raw: str) -> tuple[float, float] | None:
-    """Parse decimal, percent, or scientific number token and return (value, rounding_tol)."""
+def _parse_numeric_token(raw: str) -> tuple[Decimal, Decimal] | None:
+    """Parse decimal, percent, or scientific number token exactly with Decimal."""
     is_pct = raw.endswith("%")
     core = raw[:-1] if is_pct else raw
     m = re.match(r"^([+-]?)(\d+(?:\.\d*)?|\.\d+)(?:[eE]([+-]?\d+))?$", core)
     if not m:
         return None
     mantissa = m.group(2)
-    exp = int(m.group(3)) if m.group(3) is not None else 0
-    decimals = len(mantissa.split(".", 1)[1]) if "." in mantissa else 0
+    exp_str = m.group(3)
     try:
-        val = float(core)
+        exp = int(exp_str) if exp_str is not None else 0
     except ValueError:
         return None
-    if not math.isfinite(val):
+    if abs(exp) > 308:
         return None
-    scale = 0.01 if is_pct else 1.0
-    val *= scale
-    tol = max(0.5 * (10.0 ** (-decimals)) * (10.0 ** exp) * scale, 1e-12)
+    decimals = len(mantissa.split(".", 1)[1]) if "." in mantissa else 0
+    try:
+        val = Decimal(core)
+    except (InvalidOperation, ValueError, OverflowError):
+        return None
+    if not val.is_finite():
+        return None
+    scale = Decimal("0.01") if is_pct else Decimal("1")
+    val = val * scale
+    tol = Decimal("0.5") * (Decimal(10) ** (exp - decimals)) * scale
+    floor_tol = Decimal("1e-12")
+    if tol < floor_tol:
+        tol = floor_tol
     return val, tol
 
 
 def _match_word_candidates(
     word_l: str,
-    leaves: list[tuple[str, tuple[str, ...], float]],
-) -> list[tuple[str, tuple[str, ...], float]]:
-    exact = [
-        e for e in leaves
-        if ".".join(e[1]) == word_l or f"{e[0]}.{'.'.join(e[1])}" == word_l
-    ]
-    if exact:
-        return exact
+    leaves: list[tuple[str, tuple[str, ...], Decimal]],
+) -> list[tuple[str, tuple[str, ...], Decimal]]:
+    if "." in word_l:
+        exact = [
+            e for e in leaves
+            if ".".join(e[1]) == word_l or f"{e[0]}.{'.'.join(e[1])}" == word_l
+        ]
+        if exact:
+            return exact
     return [e for e in leaves if e[1] and e[1][-1] == word_l]
+
+
+_ZH_METRIC_ALIASES = (
+    ("平均", "mean"),
+    ("均值", "mean"),
+    ("中位数", "median"),
+    ("标准差", "std"),
+    ("准确率", "accuracy"),
+    ("嵌套", "nested"),
+    ("选模", "nested"),
+    ("主模型", "baseline"),
+    ("基线", "baseline"),
+    ("组合模型", "candidate"),
+    ("候选", "candidate"),
+)
+
+
+def _extract_claim_word_set(text: str) -> set[str]:
+    wset: set[str] = set()
+    for m in _TOKEN_RE.finditer(text):
+        if m.lastgroup == "word":
+            tl = m.group(0).lower()
+            wset.add(tl)
+            for seg in tl.split("."):
+                if seg:
+                    wset.add(seg)
+    for m in re.finditer(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+", text):
+        wset.add(m.group(0).lower().replace("-", "_"))
+    for zh_term, en_alias in _ZH_METRIC_ALIASES:
+        if zh_term in text:
+            wset.add(en_alias)
+    return wset
+
+
+def _claim_has_conflicting_named_leaf(
+    text: str,
+    word_set: set[str],
+    exp_dec: Decimal,
+    tol_dec: Decimal,
+    leaves: list[tuple[str, tuple[str, ...], Decimal]],
+) -> bool:
+    eff_tol = max(tol_dec, Decimal("1e-6")) + Decimal("1e-12")
+    has_non_ascii = any(ord(ch) > 127 for ch in text)
+    for m in _TOKEN_RE.finditer(text):
+        if m.lastgroup != "word":
+            continue
+        wl = m.group(0).lower()
+        cands = _match_word_candidates(wl, leaves)
+        if not cands:
+            continue
+        explicit_cands = [
+            e for e in cands
+            if ("." in wl)
+            or (len(e[1]) == 1)
+            or any(seg in word_set for seg in e[1][:-1])
+            or (e[0] in word_set)
+        ]
+        if explicit_cands:
+            check_cands = explicit_cands
+        elif not has_non_ascii:
+            check_cands = cands
+        else:
+            continue
+        if not any(abs(e[2] - exp_dec) <= eff_tol for e in check_cands):
+            return True
+    return False
 
 
 def _check_claim_numbers_against_json(
     claims: list[str],
-    leaves: list[tuple[str, tuple[str, ...], float]],
-    covered_indices: set[int],
+    leaves: list[tuple[str, tuple[str, ...], Decimal]],
+    claim_bound_values: dict[int, list[tuple[str, Decimal, Decimal]]],
+    claim_nonnum_covered: set[int],
     missing_reasons: list[str],
     stale_reasons: list[str],
     warnings: list[str],
     verdict_name: str,
 ) -> None:
+    eps = Decimal("1e-12")
     for idx, claim in enumerate(claims):
         if not claim.strip():
             continue
@@ -627,7 +758,8 @@ def _check_claim_numbers_against_json(
         if not num_tokens:
             continue
 
-        covered = idx in covered_indices
+        bound_vals = claim_bound_values.get(idx, [])
+        nonnum_cov = idx in claim_nonnum_covered
         word_set: set[str] = set()
         for kind, tok in tokens:
             if kind == "word":
@@ -637,10 +769,12 @@ def _check_claim_numbers_against_json(
                     if seg:
                         word_set.add(seg)
 
-        pending: tuple[str, list[tuple[str, tuple[str, ...], float]]] | None = None
+        pending: tuple[str, list[tuple[str, tuple[str, ...], Decimal]]] | None = None
         pairs_checked = 0
         pairs_matched = 0
+        bound_matched = 0
         unpaired_nums = 0
+        invalid_nums = 0
         claim_mismatches: list[str] = []
         claim_ambiguous: list[str] = []
 
@@ -654,8 +788,22 @@ def _check_claim_numbers_against_json(
 
             parsed = _parse_numeric_token(tok)
             if parsed is None:
+                invalid_nums += 1
+                pending = None
                 continue
             num_val, tol = parsed
+
+            # Check if this specific numeric token is covered by a verified explicit claim_binding.
+            is_bound_hit = False
+            for _lbl, b_exp, b_tol in bound_vals:
+                if abs(num_val - b_exp) <= max(b_tol, tol) + eps:
+                    is_bound_hit = True
+                    break
+            if is_bound_hit:
+                bound_matched += 1
+                pending = None
+                continue
+
             if pending is None:
                 unpaired_nums += 1
                 continue
@@ -664,25 +812,27 @@ def _check_claim_numbers_against_json(
             pending = None
             pairs_checked += 1
 
-            # Disambiguate using non-leaf path segments or file stem present in claim words.
+            # Disambiguate using non-leaf path segments first (e.g. 'candidate' over top-level 'auroc'),
+            # then fall back to file stem present in claim words.
             if len(cands) > 1:
-                narrowed = [
-                    e for e in cands
-                    if e[0] in word_set or any(seg in word_set for seg in e[1][:-1])
-                ]
-                if narrowed:
-                    cands = narrowed
+                non_leaf_hits = [e for e in cands if any(seg in word_set for seg in e[1][:-1])]
+                if non_leaf_hits:
+                    cands = non_leaf_hits
+                else:
+                    stem_hits = [e for e in cands if e[0] in word_set]
+                    if stem_hits:
+                        cands = stem_hits
 
             if len(cands) == 1:
                 _, p_tup, live_v = cands[0]
-                if abs(num_val - live_v) <= tol + 1e-12:
+                if abs(num_val - live_v) <= tol + eps:
                     pairs_matched += 1
                 else:
                     claim_mismatches.append(
                         f"Claim metric mismatch in {verdict_name}: '{'.'.join(p_tup)}' live={live_v} vs claim '{tok}' ({claim[:120]})."
                     )
             else:
-                if all(abs(num_val - e[2]) <= tol + 1e-12 for e in cands):
+                if all(abs(num_val - e[2]) <= tol + eps for e in cands):
                     pairs_matched += 1
                 else:
                     paths = [f"{e[0]}:{'.'.join(e[1])}={e[2]}" for e in cands[:5]]
@@ -690,8 +840,8 @@ def _check_claim_numbers_against_json(
                         f"AMBIGUOUS_CLAIM_SOURCE: '{w_label}' in {verdict_name} matches multiple values {paths} ({claim[:120]})."
                     )
 
-        if covered:
-            if claim_mismatches or claim_ambiguous:
+        if nonnum_cov and not bound_vals:
+            if claim_mismatches or claim_ambiguous or invalid_nums > 0:
                 warnings.append(f"AUTO_TEXT_MISMATCH_UNDER_BINDING ({verdict_name}): {claim[:120]}")
             continue
 
@@ -699,15 +849,19 @@ def _check_claim_numbers_against_json(
             stale_reasons.extend(claim_mismatches)
         if claim_ambiguous:
             missing_reasons.extend(claim_ambiguous)
-        if pairs_checked == 0 and not claim_ambiguous:
+        if invalid_nums > 0:
+            missing_reasons.append(
+                f"INVALID_NUMERIC_TOKEN: {invalid_nums} malformed or out-of-range numeric token(s) in {verdict_name} ({claim[:120]})."
+            )
+        if pairs_checked == 0 and bound_matched == 0 and not claim_ambiguous and invalid_nums == 0:
             missing_reasons.append(
                 f"UNVERIFIED_NUMERIC_CLAIM: numeric claim in {verdict_name} has no matched evidence metric ({claim[:120]})."
             )
-        elif pairs_matched < pairs_checked or unpaired_nums > 0:
-            if not claim_mismatches and not claim_ambiguous:
-                warnings.append(
-                    f"PARTIALLY_VERIFIED_NUMERIC_CLAIM ({verdict_name}): {pairs_matched}/{pairs_checked} matched, {unpaired_nums} unpaired ({claim[:120]})."
-                )
+        elif (unpaired_nums > 0 or pairs_matched < pairs_checked) and not claim_mismatches and not claim_ambiguous:
+            missing_reasons.append(
+                f"UNVERIFIED_NUMERIC_CLAIM: {verdict_name} has unverified numeric token(s) "
+                f"(bound={bound_matched}, matched={pairs_matched}/{pairs_checked}, unpaired={unpaired_nums}) ({claim[:120]})."
+            )
 
 
 def _check_lean_reports_freshness(
@@ -886,6 +1040,7 @@ def _evaluate_closure(
     scripts_dir = pathlib.Path(__file__).resolve().parent
     all_files = _iter_files_safe(resolved_root)
 
+    all_verdict_entries: list[tuple[pathlib.Path, dict[str, Any], list[str], dict[str, Any]]] = []
     verdict_entries: list[tuple[pathlib.Path, dict[str, Any], list[str], dict[str, Any]]] = []
     for fp in all_files:
         if not (fp.name.startswith("audit_verdict") and fp.suffix == ".json"):
@@ -893,16 +1048,29 @@ def _evaluate_closure(
         try:
             vdata = json.loads(fp.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            verdict_entries.append((fp, {}, [f"Invalid JSON: {exc}"], {"schema_valid": False, "closure_decision": "INVALID_VERDICT"}))
+            bad_entry = (fp, {}, [f"Invalid JSON: {exc}"], {"schema_valid": False, "closure_decision": "INVALID_VERDICT"})
+            all_verdict_entries.append(bad_entry)
+            verdict_entries.append(bad_entry)
             continue
         if not isinstance(vdata, dict) or vdata.get("schema") != SCHEMA_VERSION:
+            bad_schema = vdata.get("schema") if isinstance(vdata, dict) else type(vdata).__name__
+            bad_entry = (
+                fp,
+                vdata if isinstance(vdata, dict) else {},
+                [f"Invalid schema '{bad_schema}'; expected '{SCHEMA_VERSION}'."],
+                {"schema_valid": False, "closure_decision": "INVALID_VERDICT"},
+            )
+            all_verdict_entries.append(bad_entry)
+            verdict_entries.append(bad_entry)
             continue
+        errs, meta = validate_verdict_data(vdata)
+        entry = (fp, vdata, errs, meta)
+        all_verdict_entries.append(entry)
         if tag and vdata.get("tag") != tag:
             continue
         if round_num is not None and vdata.get("round") != round_num:
             continue
-        errs, meta = validate_verdict_data(vdata)
-        verdict_entries.append((fp, vdata, errs, meta))
+        verdict_entries.append(entry)
 
     if not verdict_entries:
         return {
@@ -1075,6 +1243,21 @@ def _evaluate_closure(
         for item in sorted_by_level
     ]
 
+    # Aggregate final_holdout accesses across ALL valid rounds up to target_round by split_id.
+    holdout_history: dict[str, list[tuple[int, int, str]]] = collections.defaultdict(list)
+    for av_fp, av_data, _, av_meta in all_verdict_entries:
+        if not av_meta.get("schema_valid"):
+            continue
+        av_round = av_meta.get("round", 0)
+        if av_round > target_round:
+            continue
+        sa = av_data.get("selection_audit")
+        if isinstance(sa, dict) and sa.get("evaluation_split_role") == "final_holdout":
+            sid = str(sa.get("split_id") or "__default_final_holdout__").strip() or "__default_final_holdout__"
+            hac_val = sa.get("holdout_access_count")
+            if type(hac_val) is int and hac_val >= 1:
+                holdout_history[sid].append((av_round, hac_val, av_fp.name))
+
     for vp, vdata, _, vmeta in round_entries:
         declared_hashes = vdata.get("manifest_root_hashes")
         if isinstance(declared_hashes, dict):
@@ -1094,14 +1277,26 @@ def _evaluate_closure(
                 f"Strict closure requires non-empty 'evidence_files' referencing concrete run outputs ({vp.name})."
             )
 
-        json_leaf_entries: list[tuple[str, tuple[str, ...], float]] = []
+        json_leaf_entries: list[tuple[str, tuple[str, ...], Decimal]] = []
         ev_hashes = vdata.get("evidence_sha256") if isinstance(vdata.get("evidence_sha256"), dict) else {}
+        declared_ev_resolved: set[pathlib.Path] = set()
+        substantive_evidence_count = 0
+        vp_resolved = vp.resolve()
         for ef in ev_items:
             ep = pathlib.Path(ef)
             if not ep.is_absolute():
                 ep = resolved_root / ep
+            ep_resolved = ep.resolve()
             if not ep.is_file() or ep.stat().st_size == 0:
                 missing_reasons.append(f"Missing or empty evidence file: {ef} ({vp.name})")
+                continue
+            is_self_ref_name = (
+                ep_resolved == vp_resolved
+                or (ep.name.startswith("audit_verdict") and ep.suffix.lower() == ".json")
+            )
+            if is_self_ref_name:
+                if strict:
+                    missing_reasons.append(f"SELF_REFERENTIAL_EVIDENCE: '{ef}' cannot serve as independent evidence ({vp.name}).")
                 continue
             expected_sha = ev_hashes.get(ef) or ev_hashes.get(ep.name)
             if expected_sha:
@@ -1117,13 +1312,31 @@ def _evaluate_closure(
                 except (OSError, json.JSONDecodeError) as exc:
                     missing_reasons.append(f"EVIDENCE_INVALID_JSON: {ef} ({vp.name}): {exc}")
                     continue
+                if isinstance(jdoc, dict) and str(jdoc.get("schema", "")) in _SELF_REF_SCHEMAS:
+                    if strict:
+                        missing_reasons.append(
+                            f"SELF_REFERENTIAL_EVIDENCE: '{ef}' (schema={jdoc.get('schema')}) cannot serve as independent evidence ({vp.name})."
+                        )
+                    continue
+                declared_ev_resolved.add(ep_resolved)
+                substantive_evidence_count += 1
                 if isinstance(jdoc, dict) and str(jdoc.get("schema", "")).startswith("pulse-forge."):
                     continue
                 _extract_leaf_entries(jdoc, ep.stem.lower(), json_leaf_entries)
+            else:
+                declared_ev_resolved.add(ep_resolved)
+                substantive_evidence_count += 1
 
-        # Evaluate explicit claim bindings before auto-matching claims
+        if strict and ev_items and substantive_evidence_count == 0:
+            missing_reasons.append(
+                f"NO_SUBSTANTIVE_EVIDENCE: {vp.name} requires at least one independent run output or verified Lean report in evidence_files."
+            )
+
+        # Evaluate explicit claim bindings before auto-matching claims (no blanket fallback).
         raw_claims = list(vdata.get("verified_claims", []))
-        covered_claim_indices: set[int] = set()
+        claim_bound_values: dict[int, list[tuple[str, Decimal, Decimal]]] = collections.defaultdict(list)
+        claim_nonnum_covered: set[int] = set()
+        eps = Decimal("1e-12")
         claim_bindings = vdata.get("claim_bindings")
         if isinstance(claim_bindings, list):
             for bind in claim_bindings:
@@ -1132,6 +1345,10 @@ def _evaluate_closure(
                 bp = pathlib.Path(bf)
                 if not bp.is_absolute():
                     bp = resolved_root / bp
+                bp_resolved = bp.resolve()
+                if strict and bp_resolved not in declared_ev_resolved:
+                    missing_reasons.append(f"CLAIM_BINDING_FILE_UNDECLARED: {bf} is not listed in evidence_files ({vp.name})")
+                    continue
                 if not bp.is_file():
                     missing_reasons.append(f"CLAIM_BINDING_FILE_MISSING: {bf} ({vp.name})")
                     continue
@@ -1146,20 +1363,28 @@ def _evaluate_closure(
                     continue
                 expected_val = bind["expected"]
                 binding_ok = False
-                if isinstance(expected_val, (int, float)) and not isinstance(expected_val, bool):
-                    tol = float(bind["tol"]) if bind.get("tol") is not None else 1e-6
-                    if (
-                        isinstance(live_val, (int, float))
-                        and not isinstance(live_val, bool)
-                        and math.isfinite(float(live_val))
-                        and abs(float(live_val) - float(expected_val)) <= tol
-                    ):
+                is_numeric_bind = isinstance(expected_val, (int, float)) and not isinstance(expected_val, bool)
+                exp_dec: Decimal | None = None
+                tol_dec = Decimal("1e-6")
+                if is_numeric_bind:
+                    exp_dec = _to_decimal_exact(expected_val)
+                    live_dec = _to_decimal_exact(live_val)
+                    tol_raw = bind.get("tol")
+                    tol_dec = _to_decimal_exact(tol_raw) if tol_raw is not None else Decimal("1e-6")
+                    if exp_dec is not None and live_dec is not None and tol_dec is not None and abs(live_dec - exp_dec) <= tol_dec:
                         binding_ok = True
                     else:
                         stale_reasons.append(
-                            f"CLAIM_BINDING_MISMATCH: {bf}:{field} (expected={expected_val}, live={live_val}, tol={tol})."
+                            f"CLAIM_BINDING_MISMATCH: {bf}:{field} (expected={expected_val}, live={live_val}, tol={tol_dec})."
                         )
-                elif live_val == expected_val:
+                elif isinstance(expected_val, bool):
+                    if type(live_val) is bool and live_val is expected_val:
+                        binding_ok = True
+                    else:
+                        stale_reasons.append(
+                            f"CLAIM_BINDING_MISMATCH: {bf}:{field} (expected={expected_val}, live={live_val})."
+                        )
+                elif type(live_val) is type(expected_val) and live_val == expected_val:
                     binding_ok = True
                 else:
                     stale_reasons.append(
@@ -1169,36 +1394,78 @@ def _evaluate_closure(
                 if not binding_ok:
                     continue
 
+                def _claim_num_tokens(text: str) -> list[tuple[Decimal, Decimal]]:
+                    out_nums: list[tuple[Decimal, Decimal]] = []
+                    for m in _TOKEN_RE.finditer(text):
+                        if m.lastgroup == "num":
+                            p = _parse_numeric_token(m.group(0))
+                            if p is not None:
+                                out_nums.append(p)
+                    return out_nums
+
                 if "claim" in bind and bind["claim"] is not None:
                     cref = bind["claim"]
+                    target_indices: list[int] = []
                     if isinstance(cref, int) and 0 <= cref < len(raw_claims):
-                        covered_claim_indices.add(cref)
+                        target_indices.append(cref)
                     elif isinstance(cref, str):
                         for ci, ct in enumerate(raw_claims):
                             if isinstance(ct, str) and ct == cref:
-                                covered_claim_indices.add(ci)
+                                target_indices.append(ci)
+                    for ci in target_indices:
+                        ct = raw_claims[ci] if isinstance(raw_claims[ci], str) else ""
+                        if is_numeric_bind and exp_dec is not None:
+                            ntoks = _claim_num_tokens(ct)
+                            if not ntoks:
+                                claim_nonnum_covered.add(ci)
+                            elif any(abs(nv - exp_dec) <= max(tol_dec, ntol) + eps for nv, ntol in ntoks):
+                                claim_bound_values[ci].append((field.lower(), exp_dec, tol_dec))
+                            else:
+                                stale_reasons.append(
+                                    f"CLAIM_TEXT_CONFLICTS_WITH_BINDING: claim[{ci}] in {vp.name} does not match "
+                                    f"{bf}:{field}={expected_val} ({ct[:120]})."
+                                )
+                        else:
+                            claim_nonnum_covered.add(ci)
                 else:
                     field_l = field.lower()
                     leaf_l = field_l.rsplit(".", 1)[-1]
                     matched_any = False
                     for ci, ct in enumerate(raw_claims):
-                        if not isinstance(ct, str):
+                        if not isinstance(ct, str) or not ct.strip():
                             continue
-                        wset = {m.group(0).lower() for m in _TOKEN_RE.finditer(ct) if m.lastgroup == "word"}
-                        if field_l in wset or leaf_l in wset:
-                            covered_claim_indices.add(ci)
-                            matched_any = True
+                        wset = _extract_claim_word_set(ct)
+                        if is_numeric_bind and exp_dec is not None:
+                            ntoks = _claim_num_tokens(ct)
+                            agrees = any(abs(nv - exp_dec) <= max(tol_dec, ntol) + eps for nv, ntol in ntoks)
+                            all_agree = bool(ntoks) and all(
+                                abs(nv - exp_dec) <= max(tol_dec, ntol) + eps for nv, ntol in ntoks
+                            )
+                            word_match = (field_l in wset) or (leaf_l in wset)
+                            if (agrees and word_match) or (
+                                all_agree
+                                and not _claim_has_conflicting_named_leaf(
+                                    ct, wset, exp_dec, tol_dec, json_leaf_entries
+                                )
+                            ):
+                                claim_bound_values[ci].append((field_l, exp_dec, tol_dec))
+                                matched_any = True
+                        else:
+                            if field_l in wset or leaf_l in wset:
+                                claim_nonnum_covered.add(ci)
+                                matched_any = True
                     if not matched_any:
-                        for ci, ct in enumerate(raw_claims):
-                            if isinstance(ct, str) and ct.strip():
-                                covered_claim_indices.add(ci)
+                        closure_warnings.append(
+                            f"UNUSED_CLAIM_BINDING ({vp.name}): {bf}:{field}={expected_val} matched no claim text."
+                        )
 
         # Automatic claim-to-JSON numeric verification (respecting explicit bindings)
         if strict:
             _check_claim_numbers_against_json(
                 raw_claims,
                 json_leaf_entries,
-                covered_claim_indices,
+                claim_bound_values,
+                claim_nonnum_covered,
                 missing_reasons,
                 stale_reasons,
                 closure_warnings,
@@ -1222,16 +1489,16 @@ def _evaluate_closure(
             )
 
         sel_audit = vdata.get("selection_audit")
-        if strict and isinstance(sel_audit, dict):
-            hac = sel_audit.get("holdout_access_count")
-            if (
-                sel_audit.get("evaluation_split_role") == "final_holdout"
-                and type(hac) is int
-                and hac > 1
-                and _LEVEL_RANK.get(vmeta["evidence_level"], 0) >= _LEVEL_RANK["L3"]
-            ):
+        if strict and isinstance(sel_audit, dict) and sel_audit.get("evaluation_split_role") == "final_holdout":
+            sid = str(sel_audit.get("split_id") or "__default_final_holdout__").strip() or "__default_final_holdout__"
+            recs = holdout_history.get(sid, [])
+            rounds_seen = sorted({r for r, _, _ in recs})
+            max_declared = max((h for _, h, _ in recs), default=0)
+            eff_access = max(max_declared, len(rounds_seen))
+            if eff_access > 1 and _LEVEL_RANK.get(min_level, 0) >= _LEVEL_RANK["L3"]:
                 stale_reasons.append(
-                    f"REPEATED_HOLDOUT_ACCESS_EXCEEDS_DECLARED_LEVEL: {vp.name} accessed final_holdout {hac} times; "
+                    f"REPEATED_HOLDOUT_ACCESS_EXCEEDS_DECLARED_LEVEL: split '{sid}' ({vp.name}) has effective "
+                    f"final_holdout access count {eff_access} across round(s) {rounds_seen}; "
                     "cap evidence_level at L2 or verify on an untouched holdout."
                 )
 
@@ -1309,12 +1576,28 @@ def evaluate_lab_closure(
     out["closure_scope"] = "filtered"
     out["filtered_closure_decision"] = filt_dec
     out["global_closure_decision"] = glob_dec
+    out["filtered_evidence_level"] = filtered.get("evidence_level")
+    out["global_evidence_level"] = global_res.get("evidence_level")
     out["release_ready"] = both_ready
     if not both_ready and glob_dec != "READY_TO_CLOSE":
         out["closure_decision"] = glob_dec
         out["status"] = global_res.get("status", glob_dec)
         if global_res.get("blocking_verdicts"):
             out["blocking_verdicts"] = global_res["blocking_verdicts"]
+    elif both_ready:
+        f_lv = filtered.get("evidence_level")
+        g_lv = global_res.get("evidence_level")
+        if (
+            isinstance(f_lv, str)
+            and isinstance(g_lv, str)
+            and _LEVEL_RANK.get(g_lv, 99) < _LEVEL_RANK.get(f_lv, 99)
+        ):
+            out["evidence_level"] = g_lv
+            if "allowed_scope" in global_res:
+                out["allowed_scope"] = global_res["allowed_scope"]
+            out["evidence_level_conflict"] = True
+            if global_res.get("reviewer_scopes"):
+                out["reviewer_scopes"] = global_res["reviewer_scopes"]
     return out
 
 
@@ -1331,8 +1614,14 @@ def cmd_close(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # type: ignore[override]
+        print(json.dumps({"status": "FAIL", "error": f"INVALID_ARGUMENTS: {message}"}, ensure_ascii=False), file=sys.stderr)
+        sys.exit(2)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Validate structured PulseForge audit verdicts and generate fix prompts.")
+    p = _JsonArgumentParser(description="Validate structured PulseForge audit verdicts and generate fix prompts.")
     sub = p.add_subparsers(dest="command", required=True)
 
     pt = sub.add_parser("template", help="Write a starter audit_verdict JSON template.")
@@ -1358,15 +1647,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    if args.command == "template":
-        return cmd_template(args)
-    if args.command == "validate":
-        return cmd_validate(args)
-    if args.command == "close":
-        return cmd_close(args)
-    return cmd_build_fix_prompt(args)
+    try:
+        parser = build_parser()
+        args = parser.parse_args(argv)
+        if args.command == "template":
+            return cmd_template(args)
+        if args.command == "validate":
+            return cmd_validate(args)
+        if args.command == "close":
+            return cmd_close(args)
+        return cmd_build_fix_prompt(args)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
+    except Exception as exc:
+        print(json.dumps({"status": "FAIL", "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

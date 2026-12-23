@@ -10,7 +10,7 @@ During Beat-2 parallel clean-room exploration (`dialectic_spark.py`), `proposer`
 2. **Timestamp spacing and backward jumps**: `time_sec` repeats at `0 s` and steps by `5–6 s` (causing a naive `0.5–2.5 s` filter to yield zero diff pairs), and `5` scans contain ~`3,595 s` backward jumps.
 3. **ECG polarity/HR mismatch**: roughly half of raw single-lead scans showed R-peak HR differing from device HR by `> 10 bpm`.
 
-We preserved `v1` untouched and built a clean deduplicated **`v2` oracle** keeping strictly **one canonical participant per connected duplicate component**: **`52` unique subjects (`104` unique SHA-256 EDA hashes)**, 5-fold `GroupKFold` sealed with `seal_split.py --fold-col fold`.
+We preserved `v1` untouched and built a clean deduplicated **`v2` oracle** keeping strictly **one canonical participant per connected duplicate component**: **`52` unique subjects (`104` unique SHA-256 EDA hashes)**, 5-fold `GroupKFold` sealed with `seal_split.py --fold-col fold --group-col subject_id --id-col record_id --label-col label`.
 
 ## Artifacts included
 
@@ -30,6 +30,10 @@ python -B -X utf8 examples/empirical-qol-stress/reproduce.py --n-refits 200
 # Full 2,000 subject-level label-swap refits (stdlib random.Random(42) -> p = 0.015992, 32/2001;
 # archived v1.2 NumPy RNG run reported p = 0.02499; same decision at alpha = 0.05)
 python -B -X utf8 examples/empirical-qol-stress/reproduce.py --n-refits 2000 --seed 42
+
+# Optional: also run 4-candidate nested selection replay (pooled & within-fold pair-weighted;
+# note: the 2,000 refit swaps above test the primary model only, not all 4 candidates jointly)
+python -B -X utf8 examples/empirical-qol-stress/reproduce.py --n-refits 2000 --seed 42 --replay-selection
 
 # Optional: rebuild derived CSVs from raw Zenodo 24345701 files (CC-BY-4.0)
 python -B -X utf8 examples/empirical-qol-stress/build_qol_v2_dataset.py --raw-dir /path/to/QoL_Stress/data --out-dir /tmp/qol_rebuilt

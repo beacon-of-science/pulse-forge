@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import pathlib
@@ -53,27 +54,84 @@ LEAK_PATTERNS = [
 ]
 
 
-def verify_sealed_oracle(
+def _sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_sealed_oracle(
     phase_label: str,
     scripts_dir: pathlib.Path,
     sealed_manifest: str,
     sealed_target: str,
     sealed_anchor: str = "",
 ) -> dict[str, Any]:
+    """Run seal verification without calling sys.exit so session metadata can always be persisted."""
     if not sealed_manifest:
         if sealed_anchor:
-            print(f"[{phase_label}] --sealed-anchor requires --sealed-manifest.", file=sys.stderr)
-            sys.exit(3)
-        return {"status": "SKIPPED", "manifest": None, "anchor": None}
+            return {
+                "ok": False,
+                "status": "FAILED",
+                "manifest": None,
+                "manifest_sha256": None,
+                "root_hash": None,
+                "target": None,
+                "anchor": None,
+                "anchor_sha256": None,
+                "error": f"[{phase_label}] --sealed-anchor requires --sealed-manifest.",
+            }
+        return {
+            "ok": True,
+            "status": "SKIPPED",
+            "manifest": None,
+            "manifest_sha256": None,
+            "root_hash": None,
+            "target": None,
+            "anchor": None,
+            "anchor_sha256": None,
+            "error": None,
+        }
+
     manifest_path = pathlib.Path(sealed_manifest)
     if not manifest_path.is_file():
-        print(f"[{phase_label}] SealedManifest not found: {manifest_path}", file=sys.stderr)
-        sys.exit(3)
+        return {
+            "ok": False,
+            "status": "FAILED",
+            "manifest": str(manifest_path),
+            "manifest_sha256": None,
+            "root_hash": None,
+            "target": None,
+            "anchor": None,
+            "anchor_sha256": None,
+            "error": f"[{phase_label}] SealedManifest not found: {manifest_path}",
+        }
+
+    resolved_manifest = manifest_path.resolve()
+    try:
+        manifest_sha = _sha256_file(resolved_manifest)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "status": "FAILED",
+            "manifest": str(resolved_manifest),
+            "manifest_sha256": None,
+            "root_hash": None,
+            "target": None,
+            "anchor": None,
+            "anchor_sha256": None,
+            "error": f"[{phase_label}] Failed to read SealedManifest ({resolved_manifest}): {exc}",
+        }
 
     verifier_script = scripts_dir / "seal_oracle.py"
     try:
-        mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if mdata.get("schema") == "pulse-forge.split-seal.v1":
+        mdata = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+        if isinstance(mdata, dict) and mdata.get("schema") == "pulse-forge.split-seal.v1":
             verifier_script = scripts_dir / "seal_split.py"
     except (OSError, json.JSONDecodeError):
         pass
@@ -86,35 +144,113 @@ def verify_sealed_oracle(
         str(verifier_script),
         "verify",
         "--manifest",
-        str(manifest_path.resolve()),
+        str(resolved_manifest),
     ]
+    resolved_anchor: str | None = None
+    anchor_sha: str | None = None
     if sealed_anchor:
         anchor_path = pathlib.Path(sealed_anchor)
         if not anchor_path.is_file():
-            print(f"[{phase_label}] SealedAnchor not found: {anchor_path}", file=sys.stderr)
-            sys.exit(3)
-        cmd.extend(["--anchor-file", str(anchor_path.resolve())])
+            return {
+                "ok": False,
+                "status": "FAILED",
+                "manifest": str(resolved_manifest),
+                "manifest_sha256": manifest_sha,
+                "root_hash": None,
+                "target": None,
+                "anchor": str(anchor_path),
+                "anchor_sha256": None,
+                "error": f"[{phase_label}] SealedAnchor not found: {anchor_path}",
+            }
+        resolved_anchor_p = anchor_path.resolve()
+        resolved_anchor = str(resolved_anchor_p)
+        try:
+            anchor_sha = _sha256_file(resolved_anchor_p)
+        except OSError as exc:
+            return {
+                "ok": False,
+                "status": "FAILED",
+                "manifest": str(resolved_manifest),
+                "manifest_sha256": manifest_sha,
+                "root_hash": None,
+                "target": None,
+                "anchor": resolved_anchor,
+                "anchor_sha256": None,
+                "error": f"[{phase_label}] Failed to read SealedAnchor ({resolved_anchor}): {exc}",
+            }
+        cmd.extend(["--anchor-file", resolved_anchor])
+
+    resolved_target: str | None = None
     if sealed_target:
         target_path = pathlib.Path(sealed_target)
         if not target_path.exists():
-            print(f"[{phase_label}] SealedTarget not found: {target_path}", file=sys.stderr)
-            sys.exit(3)
-        cmd.append(str(target_path.resolve()))
+            return {
+                "ok": False,
+                "status": "FAILED",
+                "manifest": str(resolved_manifest),
+                "manifest_sha256": manifest_sha,
+                "root_hash": None,
+                "target": str(target_path),
+                "anchor": resolved_anchor,
+                "anchor_sha256": anchor_sha,
+                "error": f"[{phase_label}] SealedTarget not found: {target_path}",
+            }
+        resolved_target = str(target_path.resolve())
+        cmd.append(resolved_target)
 
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode != 0:
-        print(
-            f"[BLOCKED: SEAL_VIOLATION_{phase_label}] Sealed oracle failed SHA-256/anchor integrity check ({manifest_path})!",
-            file=sys.stderr,
-        )
-        if res.stderr.strip():
-            print(res.stderr.strip(), file=sys.stderr)
-        sys.exit(3)
+        detail = res.stderr.strip() or res.stdout.strip()
+        return {
+            "ok": False,
+            "status": "FAILED",
+            "manifest": str(resolved_manifest),
+            "manifest_sha256": manifest_sha,
+            "root_hash": None,
+            "target": resolved_target,
+            "anchor": resolved_anchor,
+            "anchor_sha256": anchor_sha,
+            "error": f"[BLOCKED: SEAL_VIOLATION_{phase_label}] Sealed oracle failed SHA-256/anchor integrity check ({resolved_manifest})! {detail}".strip(),
+        }
+
+    root_hash: str | None = None
+    target_out = resolved_target
+    try:
+        ver_json = json.loads(res.stdout)
+        if isinstance(ver_json, dict):
+            rh = ver_json.get("root_hash")
+            if isinstance(rh, str) and rh:
+                root_hash = rh
+            if not target_out:
+                target_out = ver_json.get("target_root") or ver_json.get("target_file")
+    except json.JSONDecodeError:
+        pass
+
     return {
+        "ok": True,
         "status": "VERIFIED",
-        "manifest": str(manifest_path.resolve()),
-        "anchor": str(pathlib.Path(sealed_anchor).resolve()) if sealed_anchor else None,
+        "manifest": str(resolved_manifest),
+        "manifest_sha256": manifest_sha,
+        "root_hash": root_hash,
+        "target": target_out,
+        "anchor": resolved_anchor,
+        "anchor_sha256": anchor_sha,
+        "error": None,
     }
+
+
+def verify_sealed_oracle(
+    phase_label: str,
+    scripts_dir: pathlib.Path,
+    sealed_manifest: str,
+    sealed_target: str,
+    sealed_anchor: str = "",
+) -> dict[str, Any]:
+    res = check_sealed_oracle(phase_label, scripts_dir, sealed_manifest, sealed_target, sealed_anchor)
+    if not res["ok"]:
+        print(res["error"], file=sys.stderr)
+        sys.exit(3)
+    return {"status": res["status"], "manifest": res["manifest"], "anchor": res["anchor"]}
 
 
 def plan_work_dir(
@@ -235,6 +371,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--crystal-files", nargs="*", default=[], help="Purified crystal files copied into clean-room spark dir.")
     p.add_argument("--context-files", nargs="*", default=[], help="Additional UTF-8 context files to inline for HTTP backends.")
     p.add_argument("--inline-files", action="store_true", help="Confirm sending readable UTF-8 crystal/context files inline for openai-compat.")
+    p.add_argument(
+        "--allow-cross-endpoint-resume",
+        action="store_true",
+        help="Explicitly authorize resuming an openai-compat session against a different --api-base endpoint.",
+    )
     p.add_argument("--max-inline-bytes", type=int, default=262144, help="Maximum total bytes for inline HTTP context files.")
     p.add_argument("--sealed-manifest", default="", help="Path to SHA-256 manifest generated by seal_oracle.py or seal_split.py.")
     p.add_argument("--sealed-target", default="", help="Optional override target path for seal verification.")
@@ -336,6 +477,15 @@ def main(argv: list[str] | None = None, *, default_backend: str | None = None) -
     is_resume = bool(args.resume_session_id.strip())
     resume_sid = args.resume_session_id.strip()
 
+    # Validate --context-files exist for ALL backends before mutating directories.
+    resolved_context_files: list[pathlib.Path] = []
+    for cf in args.context_files or []:
+        cp = pathlib.Path(cf)
+        if not cp.is_file():
+            print(f"Context file not found or not a regular file: {cf}", file=sys.stderr)
+            return 1
+        resolved_context_files.append(cp.resolve())
+
     # Plan paths and run all preflight checks BEFORE creating directories or copying crystal files.
     work_dir, resolved_crystals = plan_work_dir(args, lab_root_path, is_resume)
     log_dir = work_dir / "logs"
@@ -345,15 +495,48 @@ def main(argv: list[str] | None = None, *, default_backend: str | None = None) -
     final_path = log_dir / f"final_{args.tag}.md"
     stderr_path = log_dir / f"stderr_{args.tag}.log"
     session_meta_path = log_dir / f"session_{args.tag}.json"
+    run_id = str(uuid.uuid4())
 
     scripts_dir = pathlib.Path(__file__).resolve().parent
-    preflight_seal = verify_sealed_oracle("PREFLIGHT", scripts_dir, args.sealed_manifest, args.sealed_target, args.sealed_anchor)
+    preflight_seal = check_sealed_oracle("PREFLIGHT", scripts_dir, args.sealed_manifest, args.sealed_target, args.sealed_anchor)
+    if not preflight_seal["ok"]:
+        print(preflight_seal["error"], file=sys.stderr)
+        # Persist audit record for failed preflight without copying crystal files.
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            fail_meta = {
+                "schema": "pulse-forge.session.v1",
+                "run_id": run_id,
+                "backend": backend,
+                "tag": args.tag,
+                "role": args.role,
+                "stance": args.stance or None,
+                "state": "FAILED",
+                "session_id": resume_sid if is_resume else "",
+                "resumed_from": resume_sid if is_resume else None,
+                "model": api_model_resolved or "<config.toml default>",
+                "lab_root": str(lab_root_path),
+                "work_dir": str(work_dir),
+                "sealed_manifest": str(pathlib.Path(args.sealed_manifest).resolve()) if args.sealed_manifest else None,
+                "sealed_anchor": str(pathlib.Path(args.sealed_anchor).resolve()) if args.sealed_anchor else None,
+                "preflight_seal_check": "FAILED",
+                "postflight_seal_check": "NOT_RUN",
+                "seal_error": preflight_seal["error"],
+                "exit_code": 3,
+                "backend_exit_code": None,
+                "updated_at_utc": "",
+            }
+            write_session_meta(session_meta_path, fail_meta)
+        except OSError:
+            pass
+        return 3
 
     cmd: list[str] = []
     sandbox_label = args.sandbox
     custom_session_id = resume_sid if is_resume else ""
     http_prompt_text = prompt_text
     inlined_files_meta: list[dict[str, Any]] = []
+    historical_inlined_names: list[str] = []
     try:
         if backend == "codex":
             cmd, sandbox_label = _backends.build_codex_command(
@@ -391,9 +574,29 @@ def main(argv: list[str] | None = None, *, default_backend: str | None = None) -
             sandbox_label = "custom-cmd"
         else:
             sandbox_label = "http-api"
-            target_files = [pathlib.Path(cf).resolve() for cf in (args.crystal_files or [])] + [
-                pathlib.Path(cf).resolve() for cf in (args.context_files or [])
-            ]
+            if is_resume:
+                hist_info = _backends.inspect_openai_compat_history(log_dir, resume_sid)
+                historical_inlined_names = list(hist_info.get("inlined_file_names") or [])
+                prev_origin = str(hist_info.get("origin_api_base") or "").rstrip("/")
+                prev_last = str(hist_info.get("last_api_base") or "").rstrip("/")
+                cur_base = api_base_resolved.rstrip("/")
+                endpoint_changed = bool((prev_origin and prev_origin != cur_base) or (prev_last and prev_last != cur_base))
+                if endpoint_changed:
+                    if historical_inlined_names:
+                        if not (args.inline_files and args.allow_cross_endpoint_resume):
+                            raise ValueError(
+                                "[BLOCKED: HTTP_CROSS_ENDPOINT_INLINE_HISTORY] Resuming session "
+                                f"'{resume_sid}' changes endpoint from '{prev_last or prev_origin}' to '{cur_base}' "
+                                f"while prior history contains attached file(s) {historical_inlined_names}. "
+                                "Pass both --inline-files and --allow-cross-endpoint-resume to confirm."
+                            )
+                    elif not args.allow_cross_endpoint_resume:
+                        raise ValueError(
+                            "[BLOCKED: HTTP_ENDPOINT_CHANGED_ON_RESUME] Resuming session "
+                            f"'{resume_sid}' changes endpoint from '{prev_last or prev_origin}' to '{cur_base}'. "
+                            "Pass --allow-cross-endpoint-resume to confirm."
+                        )
+            target_files = [pathlib.Path(cf).resolve() for cf in (args.crystal_files or [])] + resolved_context_files
             inline_block, inlined_files_meta = _backends.prepare_openai_compat_inline_context(
                 target_files,
                 inline_approved=bool(args.inline_files),
@@ -416,8 +619,15 @@ def main(argv: list[str] | None = None, *, default_backend: str | None = None) -
         sync_crystal_files(resolved_crystals, work_dir, log_dir, args.tag)
     saved_prompt_path.write_text(prompt_text, encoding="utf-8")
 
+    current_inlined_names = [item["name"] for item in inlined_files_meta]
+    effective_sent_files: list[str] = []
+    for nm in historical_inlined_names + current_inlined_names:
+        if nm not in effective_sent_files:
+            effective_sent_files.append(nm)
+
     meta: dict[str, Any] = {
         "schema": "pulse-forge.session.v1",
+        "run_id": run_id,
         "backend": backend,
         "tag": args.tag,
         "role": args.role,
@@ -436,14 +646,23 @@ def main(argv: list[str] | None = None, *, default_backend: str | None = None) -
         "spark_over_prompt_warn": spark_over_prompt,
         "sealed_manifest": str(pathlib.Path(args.sealed_manifest).resolve()) if args.sealed_manifest else None,
         "sealed_anchor": str(pathlib.Path(args.sealed_anchor).resolve()) if args.sealed_anchor else None,
+        "pinned_manifest_sha256": preflight_seal["manifest_sha256"],
+        "pinned_root_hash": preflight_seal["root_hash"],
+        "pinned_target": preflight_seal["target"],
+        "pinned_anchor_sha256": preflight_seal["anchor_sha256"],
         "preflight_seal_check": preflight_seal["status"],
         "postflight_seal_check": "NOT_RUN",
+        "seal_error": None,
         "visible_inputs": {
             "role": args.role,
             "work_dir": str(work_dir),
             "crystal_files": [p.name for p in resolved_crystals],
-            "context_files": [pathlib.Path(c).name for c in (args.context_files or [])],
-            "inlined_files": [item["name"] for item in inlined_files_meta],
+            "copied_crystal_files": [p.name for p in resolved_crystals],
+            "context_files": [p.name for p in resolved_context_files],
+            "referenced_context_files": [p.name for p in resolved_context_files],
+            "inlined_files": current_inlined_names,
+            "historical_inlined_files": historical_inlined_names,
+            "effective_sent_files": effective_sent_files,
         },
         "stream_jsonl": str(stream_path),
         "final_markdown": str(final_path),
@@ -454,6 +673,7 @@ def main(argv: list[str] | None = None, *, default_backend: str | None = None) -
         "pid": 0,
         "updated_at_utc": "",
         "exit_code": None,
+        "backend_exit_code": None,
     }
     if backend == "openai-compat":
         meta["api_base"] = api_base_resolved
@@ -489,63 +709,112 @@ def main(argv: list[str] | None = None, *, default_backend: str | None = None) -
         write_session_meta(session_meta_path, meta)
         print(f"PULSEFORGE_SESSION_ID={sid}", flush=True)
 
-    if backend == "codex":
-        exit_code, timeout_reason, elapsed = _backends.run_codex_backend(
-            cmd,
-            work_dir=work_dir,
-            saved_prompt_path=saved_prompt_path,
-            stderr_path=stderr_path,
-            stream_path=stream_path,
-            max_minutes=args.max_minutes,
-            idle_timeout=args.idle_timeout,
-            on_start=_on_start,
-            on_session_id=_on_session_id,
-        )
-    elif backend == "gemini":
-        exit_code, timeout_reason, elapsed = _backends.run_gemini_backend(
-            cmd,
-            work_dir=work_dir,
-            saved_prompt_path=saved_prompt_path,
-            stderr_path=stderr_path,
-            stream_path=stream_path,
-            final_path=final_path,
-            max_minutes=args.max_minutes,
-            idle_timeout=args.idle_timeout,
-            on_start=_on_start,
-            on_session_id=_on_session_id,
-        )
-    elif backend == "openai-compat":
-        exit_code, timeout_reason, elapsed = _backends.run_openai_compat_backend(
-            api_base=api_base_resolved,
-            model=api_model_resolved,
-            api_key_env=api_key_env_resolved,
-            prompt_text=http_prompt_text,
-            is_resume=is_resume,
-            resume_session_id=resume_sid,
-            log_dir=log_dir,
-            stderr_path=stderr_path,
-            stream_path=stream_path,
-            final_path=final_path,
-            max_minutes=args.max_minutes,
-            on_start=_on_start,
-            on_session_id=_on_session_id,
-        )
-    else:
-        exit_code, timeout_reason, elapsed = _backends.run_custom_cmd_backend(
-            cmd,
-            work_dir=work_dir,
-            saved_prompt_path=saved_prompt_path,
-            stderr_path=stderr_path,
-            stream_path=stream_path,
-            final_path=final_path,
-            session_id=custom_session_id,
-            max_minutes=args.max_minutes,
-            idle_timeout=args.idle_timeout,
-            on_start=_on_start,
-            on_session_id=_on_session_id,
-        )
+    # Remove stale final output from any earlier run sharing the same work_dir and tag.
+    if final_path.is_file():
+        try:
+            final_path.unlink()
+        except OSError:
+            pass
+    # Persist PENDING state before spawning the backend so launch failures remain auditable.
+    write_session_meta(session_meta_path, meta)
+
+    try:
+        if backend == "codex":
+            exit_code, timeout_reason, elapsed = _backends.run_codex_backend(
+                cmd,
+                work_dir=work_dir,
+                saved_prompt_path=saved_prompt_path,
+                stderr_path=stderr_path,
+                stream_path=stream_path,
+                max_minutes=args.max_minutes,
+                idle_timeout=args.idle_timeout,
+                on_start=_on_start,
+                on_session_id=_on_session_id,
+            )
+        elif backend == "gemini":
+            exit_code, timeout_reason, elapsed = _backends.run_gemini_backend(
+                cmd,
+                work_dir=work_dir,
+                saved_prompt_path=saved_prompt_path,
+                stderr_path=stderr_path,
+                stream_path=stream_path,
+                final_path=final_path,
+                max_minutes=args.max_minutes,
+                idle_timeout=args.idle_timeout,
+                on_start=_on_start,
+                on_session_id=_on_session_id,
+            )
+        elif backend == "openai-compat":
+            exit_code, timeout_reason, elapsed = _backends.run_openai_compat_backend(
+                api_base=api_base_resolved,
+                model=api_model_resolved,
+                api_key_env=api_key_env_resolved,
+                prompt_text=http_prompt_text,
+                is_resume=is_resume,
+                resume_session_id=resume_sid,
+                log_dir=log_dir,
+                stderr_path=stderr_path,
+                stream_path=stream_path,
+                final_path=final_path,
+                max_minutes=args.max_minutes,
+                on_start=_on_start,
+                on_session_id=_on_session_id,
+                inlined_files_meta=inlined_files_meta,
+            )
+        else:
+            exit_code, timeout_reason, elapsed = _backends.run_custom_cmd_backend(
+                cmd,
+                work_dir=work_dir,
+                saved_prompt_path=saved_prompt_path,
+                stderr_path=stderr_path,
+                stream_path=stream_path,
+                final_path=final_path,
+                session_id=custom_session_id,
+                max_minutes=args.max_minutes,
+                idle_timeout=args.idle_timeout,
+                on_start=_on_start,
+                on_session_id=_on_session_id,
+            )
+    except OSError as exc:
+        meta["state"] = "FAILED"
+        meta["exit_code"] = 1
+        meta["backend_exit_code"] = None
+        meta["launch_error"] = str(exc)
+        write_session_meta(session_meta_path, meta)
+        print(f"Backend launch failed ({backend}): {exc}", file=sys.stderr)
+        return 1
 
     meta["elapsed_sec"] = elapsed
+    backend_exit = 124 if timeout_reason else exit_code
+    meta["backend_exit_code"] = backend_exit
+
+    postflight_seal = check_sealed_oracle("POSTFLIGHT", scripts_dir, args.sealed_manifest, args.sealed_target, args.sealed_anchor)
+    identity_error = ""
+    if postflight_seal["ok"] and preflight_seal["status"] == "VERIFIED":
+        for fld, label in (
+            ("manifest_sha256", "manifest_sha256"),
+            ("root_hash", "root_hash"),
+            ("target", "target"),
+            ("anchor_sha256", "anchor_sha256"),
+        ):
+            if preflight_seal.get(fld) != postflight_seal.get(fld):
+                identity_error = (
+                    f"[BLOCKED: SEAL_IDENTITY_CHANGED_DURING_RUN] {label} changed between preflight "
+                    f"({preflight_seal.get(fld)}) and postflight ({postflight_seal.get(fld)})."
+                )
+                break
+
+    if not postflight_seal["ok"] or identity_error:
+        seal_err = identity_error or str(postflight_seal["error"])
+        meta["postflight_seal_check"] = "FAILED"
+        meta["seal_error"] = seal_err
+        meta["state"] = "FAILED"
+        meta["exit_code"] = 3
+        write_session_meta(session_meta_path, meta)
+        print(seal_err, file=sys.stderr)
+        return 3
+
+    meta["postflight_seal_check"] = postflight_seal["status"]
     if timeout_reason:
         meta["state"] = timeout_reason
         exit_code = 124
@@ -553,10 +822,6 @@ def main(argv: list[str] | None = None, *, default_backend: str | None = None) -
     else:
         meta["state"] = "COMPLETED" if exit_code == 0 else "FAILED"
     meta["exit_code"] = exit_code
-    write_session_meta(session_meta_path, meta)
-
-    postflight_seal = verify_sealed_oracle("POSTFLIGHT", scripts_dir, args.sealed_manifest, args.sealed_target, args.sealed_anchor)
-    meta["postflight_seal_check"] = postflight_seal["status"]
     write_session_meta(session_meta_path, meta)
 
     if final_path.is_file():
